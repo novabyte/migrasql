@@ -1,0 +1,283 @@
+// Copyright 2026 Christopher Molozian, and contributors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package parse
+
+import (
+	"fmt"
+	"strings"
+	"unicode/utf8"
+)
+
+// TokenType identifies the kind of token scanned.
+type TokenType int
+
+const (
+	EOF TokenType = iota
+	ERROR
+	SELECT
+	CREATE
+	INSERT
+	UPDATE
+	DELETE
+	IDENT
+	STRING
+	SEMICOLON
+	OTHERCHAR
+	COMMENT
+)
+
+func (t TokenType) String() string {
+	switch t {
+	case EOF:
+		return "EOF"
+	case ERROR:
+		return "ERROR"
+	case SELECT:
+		return "SELECT"
+	case CREATE:
+		return "CREATE"
+	case INSERT:
+		return "INSERT"
+	case UPDATE:
+		return "UPDATE"
+	case DELETE:
+		return "DELETE"
+	case IDENT:
+		return "IDENT"
+	case STRING:
+		return "STRING"
+	case SEMICOLON:
+		return ";"
+	case OTHERCHAR:
+		return "OTHERCHAR"
+	case COMMENT:
+		return "COMMENT"
+	default:
+		return "UNKNOWN"
+	}
+}
+
+// Token represents a single lexical item scanned.
+type Token struct {
+	Line int
+	Type TokenType
+	Val  string
+}
+
+func (t Token) String() string {
+	return fmt.Sprintf("Token{Line: %d, Type: %s, Val: %s}", t.Line, t.Type.String(), t.Val)
+}
+
+// Lexer represents the current cursor in the scanner.
+type Lexer struct {
+	input  string
+	line   int
+	pos    int
+	start  int
+	tokens chan Token
+}
+
+// NewLexer constructs a Lexer and starts the goroutine scanner.
+// The tokens channel should be drained, or call NextToken until the EOF token.
+func NewLexer(input string) *Lexer {
+	lexer := &Lexer{
+		input:  input,
+		line:   1,
+		tokens: make(chan Token, 16),
+	}
+	go lexer.run()
+	return lexer
+}
+
+// NextToken returns the next token from the scanner channel.
+func (l *Lexer) NextToken() Token {
+	return <-l.tokens
+}
+
+func (l *Lexer) backup() {
+	if l.pos == 0 {
+		return
+	}
+	_, size := utf8.DecodeLastRuneInString(l.input[:l.pos])
+	r, _ := utf8.DecodeRuneInString(l.input[l.pos-size:])
+	l.pos -= size
+	if r == '\n' {
+		l.line--
+	}
+}
+
+func (l *Lexer) current() string {
+	return l.input[l.start:l.pos]
+}
+
+func (l *Lexer) emit(t TokenType, val string) {
+	l.tokens <- Token{Line: l.line, Type: t, Val: val}
+	l.start = l.pos
+}
+
+func (l *Lexer) ignore() {
+	l.start = l.pos
+}
+
+func (l *Lexer) errorf(format string, args ...interface{}) stateFn {
+	l.tokens <- Token{Line: l.line, Type: ERROR, Val: fmt.Sprintf(format, args...)}
+	return nil
+}
+
+const eof = -1
+
+func (l *Lexer) next() rune {
+	if l.pos >= len(l.input) {
+		return eof
+	}
+	r, size := utf8.DecodeRuneInString(l.input[l.pos:])
+	l.pos += size
+	if r == '\n' {
+		l.line++
+	}
+	return r
+}
+
+func (l *Lexer) peek() rune {
+	if l.pos >= len(l.input) {
+		return eof
+	}
+	r, _ := utf8.DecodeRuneInString(l.input[l.pos:])
+	return r
+}
+
+type stateFn func(*Lexer) stateFn
+
+func (l *Lexer) run() {
+	for state := lexInitial; state != nil; {
+		state = state(l)
+	}
+	close(l.tokens)
+}
+
+func lexInitial(l *Lexer) stateFn {
+	for {
+		r := l.next()
+		switch {
+		case r == eof:
+			l.emit(EOF, "")
+			return nil
+		case isWhitespace(r):
+			for isWhitespace(l.peek()) {
+				l.next()
+			}
+			l.ignore()
+		case r == '-' && l.peek() == '-':
+			return lexLineComment
+		case r == '/' && l.peek() == '*':
+			return lexBlockComment
+		case r == ';':
+			l.emit(SEMICOLON, ";")
+		case r == '\'':
+			return lexString
+		case isIdentStart(r):
+			l.backup()
+			return lexIdentOrKeyword
+		default:
+			l.emit(OTHERCHAR, string(r))
+		}
+	}
+}
+
+func lexLineComment(l *Lexer) stateFn {
+	l.next() // second '-'
+	for {
+		r := l.peek()
+		if r == '\n' || r == eof {
+			break
+		}
+		l.next()
+	}
+	body := l.current()[2:] // strip '--' from current buffer
+	l.emit(COMMENT, body)
+	return lexInitial
+}
+
+func lexBlockComment(l *Lexer) stateFn {
+	l.next() // consume '*'
+	var buf strings.Builder
+	buf.WriteString("/*")
+
+	for {
+		r := l.next()
+		switch {
+		case r == eof:
+			return l.errorf("unclosed block comment")
+		case r == '*' && l.peek() == '/':
+			l.next() // consume '/'
+			buf.WriteString("*/")
+			l.emit(COMMENT, buf.String())
+			return lexInitial
+		default:
+			buf.WriteRune(r)
+		}
+	}
+}
+
+func lexString(l *Lexer) stateFn {
+	for {
+		r := l.next()
+		switch {
+		case r == eof:
+			return l.errorf("unclosed string")
+		case r == '\\':
+			// consume escaped character
+			l.next()
+		case r == '\'':
+			l.emit(STRING, l.current())
+			return lexInitial
+		}
+	}
+}
+
+func lexIdentOrKeyword(l *Lexer) stateFn {
+	l.next()
+	for isIdentContinue(l.peek()) {
+		l.next()
+	}
+	word := l.current()
+	switch strings.ToUpper(word) {
+	case "CREATE":
+		l.emit(CREATE, word)
+	case "DELETE":
+		l.emit(DELETE, word)
+	case "INSERT":
+		l.emit(INSERT, word)
+	case "SELECT":
+		l.emit(SELECT, word)
+	case "UPDATE":
+		l.emit(UPDATE, word)
+	default:
+		l.emit(IDENT, word)
+	}
+	return lexInitial
+}
+
+func isIdentContinue(r rune) bool {
+	return isIdentStart(r) || (r >= '0' && r <= '9')
+}
+
+func isIdentStart(r rune) bool {
+	return r == '_' || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z')
+}
+
+func isWhitespace(r rune) bool {
+	return r == ' ' || r == '\t' || r == '\r' || r == '\n'
+}
