@@ -64,6 +64,8 @@ func (k Kind) String() string {
 		return "UPDATE"
 	case KindWith:
 		return "WITH"
+	case KindUnknown:
+		return "UNKNOWN"
 	default:
 		panic("unreachable")
 	}

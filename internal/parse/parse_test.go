@@ -83,6 +83,19 @@ SELECT 1;
 TRUNCATE users;
 `,
 			wants: []Kind{KindTruncate},
+		}, {
+			name:  "empty script",
+			input: ``,
+			wants: []Kind{},
+		}, {
+			name: "only comments",
+			input: `
+-- +migrate Up
+-- some comment.
+-- +migrate Down
+-- some other comment.
+`,
+			wants: []Kind{KindUnknown},
 		},
 	}
 	for _, tt := range cases {
