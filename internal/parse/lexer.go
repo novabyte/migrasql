@@ -25,47 +25,65 @@ type TokenType int
 
 const (
 	EOF TokenType = iota
-	ERROR
-	SELECT
-	CREATE
-	INSERT
-	UPDATE
-	DELETE
-	IDENT
-	STRING
-	SEMICOLON
-	OTHERCHAR
-	COMMENT
+	Alter
+	Comment
+	Create
+	Delete
+	Do
+	Drop
+	Error
+	Grant
+	Ident
+	Insert
+	OtherChar
+	Select
+	Semicolon
+	String
+	Truncate
+	Update
+	With
 )
 
 func (t TokenType) String() string {
 	switch t {
 	case EOF:
 		return "EOF"
-	case ERROR:
-		return "ERROR"
-	case SELECT:
-		return "SELECT"
-	case CREATE:
+	case Alter:
+		return "ALTER"
+	case Comment:
+		return "Comment"
+	case Create:
 		return "CREATE"
-	case INSERT:
-		return "INSERT"
-	case UPDATE:
-		return "UPDATE"
-	case DELETE:
+	case Delete:
 		return "DELETE"
-	case IDENT:
-		return "IDENT"
-	case STRING:
-		return "STRING"
-	case SEMICOLON:
+	case Do:
+		return "DO"
+	case Drop:
+		return "DROP"
+	case Error:
+		return "Error"
+	case Grant:
+		return "GRANT"
+	case Ident:
+		return "Ident"
+	case Insert:
+		return "INSERT"
+	case OtherChar:
+		return "OtherChar"
+	case Select:
+		return "SELECT"
+	case String:
+		return "String"
+	case Semicolon:
 		return ";"
-	case OTHERCHAR:
-		return "OTHERCHAR"
-	case COMMENT:
-		return "COMMENT"
+	case Truncate:
+		return "TRUNCATE"
+	case Update:
+		return "UPDATE"
+	case With:
+		return "WITH"
 	default:
-		return "UNKNOWN"
+		panic("unreachable")
 	}
 }
 
@@ -132,7 +150,7 @@ func (l *Lexer) ignore() {
 }
 
 func (l *Lexer) errorf(format string, args ...interface{}) stateFn {
-	l.tokens <- Token{Line: l.line, Type: ERROR, Val: fmt.Sprintf(format, args...)}
+	l.tokens <- Token{Line: l.line, Type: Error, Val: fmt.Sprintf(format, args...)}
 	return nil
 }
 
@@ -184,14 +202,24 @@ func lexInitial(l *Lexer) stateFn {
 		case r == '/' && l.peek() == '*':
 			return lexBlockComment
 		case r == ';':
-			l.emit(SEMICOLON, ";")
+			l.emit(Semicolon, ";")
 		case r == '\'':
 			return lexString
+		case r == '"':
+			return lexQuotedIdent
+		case (r == 'E' || r == 'e') && l.peek() == '\'':
+			l.next() // consume '''
+			return lexEscapeString
+		case r == '$':
+			if delim, ok := l.lexDollarOpen(); ok {
+				return lexDollarString(delim)
+			}
+			l.emit(OtherChar, string(r))
 		case isIdentStart(r):
 			l.backup()
 			return lexIdentOrKeyword
 		default:
-			l.emit(OTHERCHAR, string(r))
+			l.emit(OtherChar, string(r))
 		}
 	}
 }
@@ -206,27 +234,28 @@ func lexLineComment(l *Lexer) stateFn {
 		l.next()
 	}
 	body := l.current()[2:] // strip '--' from current buffer
-	l.emit(COMMENT, body)
+	l.emit(Comment, body)
 	return lexInitial
 }
 
 func lexBlockComment(l *Lexer) stateFn {
 	l.next() // consume '*'
-	var buf strings.Builder
-	buf.WriteString("/*")
-
+	depth := 1
 	for {
 		r := l.next()
 		switch {
 		case r == eof:
 			return l.errorf("unclosed block comment")
+		case r == '/' && l.peek() == '*':
+			l.next() // consume '*'
+			depth++
 		case r == '*' && l.peek() == '/':
 			l.next() // consume '/'
-			buf.WriteString("*/")
-			l.emit(COMMENT, buf.String())
-			return lexInitial
-		default:
-			buf.WriteRune(r)
+			depth--
+			if depth == 0 {
+				l.emit(Comment, l.current())
+				return lexInitial
+			}
 		}
 	}
 }
@@ -237,12 +266,83 @@ func lexString(l *Lexer) stateFn {
 		switch {
 		case r == eof:
 			return l.errorf("unclosed string")
-		case r == '\\':
-			// consume escaped character
-			l.next()
 		case r == '\'':
-			l.emit(STRING, l.current())
+			if l.peek() == '\'' {
+				l.next()
+				continue
+			}
+			l.emit(String, l.current())
 			return lexInitial
+		}
+	}
+}
+
+func lexEscapeString(l *Lexer) stateFn {
+	for {
+		r := l.next()
+		switch {
+		case r == eof:
+			return l.errorf("unclosed string")
+		case r == '\\':
+			l.next() // escaped character
+		case r == '\'':
+			if l.peek() == '\'' {
+				l.next()
+				continue
+			}
+			l.emit(String, l.current())
+			return lexInitial
+		}
+	}
+}
+
+func lexQuotedIdent(l *Lexer) stateFn {
+	for {
+		r := l.next()
+		switch {
+		case r == eof:
+			return l.errorf("unclosed quoted identifier")
+		case r == '"':
+			if l.peek() == '"' {
+				l.next()
+				continue
+			}
+			l.emit(Ident, l.current())
+			return lexInitial
+		}
+	}
+}
+
+func (l *Lexer) lexDollarOpen() (string, bool) {
+	mark := l.pos
+	if isIdentStart(l.peek()) {
+		l.next()
+		for isIdentContinue(l.peek()) {
+			l.next()
+		}
+	}
+	if l.peek() != '$' {
+		l.pos = mark
+		return "", false
+	}
+	l.next() // closing '$'
+	return l.current(), true
+}
+
+func lexDollarString(delim string) stateFn {
+	return func(l *Lexer) stateFn {
+		for {
+			if l.pos >= len(l.input) {
+				return l.errorf("unclosed dollar-quoted string")
+			}
+			if strings.HasPrefix(l.input[l.pos:], delim) {
+				for i := 0; i < len(delim); i++ {
+					l.next() // consume closing delimiter
+				}
+				l.emit(String, l.current())
+				return lexInitial
+			}
+			l.next()
 		}
 	}
 }
@@ -254,18 +354,30 @@ func lexIdentOrKeyword(l *Lexer) stateFn {
 	}
 	word := l.current()
 	switch strings.ToUpper(word) {
+	case "ALTER":
+		l.emit(Alter, word)
 	case "CREATE":
-		l.emit(CREATE, word)
+		l.emit(Create, word)
 	case "DELETE":
-		l.emit(DELETE, word)
+		l.emit(Delete, word)
+	case "DO":
+		l.emit(Do, word)
+	case "DROP":
+		l.emit(Drop, word)
+	case "GRANT":
+		l.emit(Grant, word)
 	case "INSERT":
-		l.emit(INSERT, word)
+		l.emit(Insert, word)
 	case "SELECT":
-		l.emit(SELECT, word)
+		l.emit(Select, word)
+	case "TRUNCATE":
+		l.emit(Truncate, word)
 	case "UPDATE":
-		l.emit(UPDATE, word)
+		l.emit(Update, word)
+	case "WITH":
+		l.emit(With, word)
 	default:
-		l.emit(IDENT, word)
+		l.emit(Ident, word)
 	}
 	return lexInitial
 }
