@@ -237,7 +237,7 @@ func lexInitial(l *Lexer) stateFn {
 			}
 			l.ignore()
 		case r == '-' && l.peek() == '-':
-			l.next() // second '-'
+			l.next()
 			return lexLineComment(len("--"))
 		case r == '#' && l.atLineStart() && isHashCommentFollower(l.peek()):
 			return lexLineComment(len("#"))
@@ -250,7 +250,7 @@ func lexInitial(l *Lexer) stateFn {
 		case r == '"':
 			return lexQuotedIdent
 		case (r == 'E' || r == 'e') && l.peek() == '\'':
-			l.next() // consume '''
+			l.next()
 			return lexEscapeString
 		case r == '$':
 			if delim, ok := l.lexDollarOpen(); ok {
@@ -298,7 +298,7 @@ func isHashCommentFollower(r rune) bool {
 }
 
 func lexBlockComment(l *Lexer) stateFn {
-	l.next() // consume '*'
+	l.next() // the '*' of the opening "/*", which lexInitial only peeked at
 	depth := 1
 	for {
 		r := l.next()
@@ -306,10 +306,10 @@ func lexBlockComment(l *Lexer) stateFn {
 		case r == eof:
 			return l.errorf("unclosed block comment")
 		case r == '/' && l.peek() == '*':
-			l.next() // consume '*'
+			l.next()
 			depth++
 		case r == '*' && l.peek() == '/':
-			l.next() // consume '/'
+			l.next()
 			depth--
 			if depth == 0 {
 				body := l.current()

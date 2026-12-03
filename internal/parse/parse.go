@@ -195,8 +195,7 @@ func Parse(input string) ([]Statement, error) {
 
 	statements := make([]Statement, 0)
 	var (
-		// Buffer
-		comments []Token // precede the current statement
+		comments []Token // only comments before the first token; later comments are carried in tokens
 		tokens   []Token
 	)
 	flush := func() {
