@@ -271,3 +271,91 @@ func TestUnclosed(t *testing.T) {
 		}
 	}
 }
+
+func TestGap(t *testing.T) {
+	tokens := lex("a b\n\tc/* x */d -- y\ne;f")
+	wants := []struct {
+		val string
+		gap Gap
+	}{
+		{"a", GapNone},
+		{"b", GapSpace},
+		{"c", GapNewline},
+		{"/* x */", GapNone},
+		{"d", GapSpace},
+		{" y", GapSpace},
+		{"e", GapNewline},
+		{";", GapNone},
+		{"f", GapNone},
+		{"", GapNone},
+	}
+	if len(tokens) != len(wants) {
+		t.Fatalf("got %d tokens, want %d: %v", len(tokens), len(wants), tokens)
+	}
+	for i, want := range wants {
+		if tokens[i].Val != want.val || tokens[i].Gap != want.gap {
+			t.Errorf("token %d: got %s with gap %d, want %q with gap %d", i, tokens[i], tokens[i].Gap, want.val, want.gap)
+		}
+	}
+}
+
+func TestHashComment(t *testing.T) {
+	comments := map[string]string{
+		"# note\nSELECT":    " note",
+		"#\nSELECT":         "",
+		"#":                 "",
+		"  \t# indented":    " indented",
+		"SELECT\n# x\n1":    " x",
+		"# don't; split it": " don't; split it",
+	}
+	for input, want := range comments {
+		var found bool
+		for _, token := range lex(input) {
+			if token.Type == Error {
+				t.Errorf("lex(%q): %s", input, token)
+			}
+			if token.Type == Comment {
+				found = true
+				if token.Val != want {
+					t.Errorf("lex(%q): got comment %q, want %q", input, token.Val, want)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("lex(%q): got no Comment, want %q", input, want)
+		}
+	}
+
+	notComments := []string{
+		"SELECT 5 # 3",
+		"SELECT data #>> '{a}'",
+		"SELECT data\n#>> '{a}'",
+		"SELECT data\n#- '{a}'",
+		"#tmp",
+		"INSERT INTO\n#tmp VALUES (1)",
+	}
+	for _, input := range notComments {
+		for _, token := range lex(input) {
+			if token.Type == Comment {
+				t.Errorf("lex(%q): got %s, want no Comment", input, token)
+			}
+		}
+	}
+}
+
+func TestHintComment(t *testing.T) {
+	inputs := map[string]TokenType{
+		"/*!40101 SET NAMES utf8mb4 */": Hint,
+		"/*! STRAIGHT_JOIN */":          Hint,
+		"/*+ INDEX(t idx) */":           Hint,
+		"/* ! not a hint */":            Comment,
+		"/* + not a hint */":            Comment,
+		"/**/":                          Comment,
+	}
+	for input, want := range inputs {
+		tokens := lex(input)
+		if tokens[0].Type != want || tokens[0].Val != input {
+			t.Errorf("got %s, want %s with val %q", tokens[0], want, input)
+		}
+	}
+}

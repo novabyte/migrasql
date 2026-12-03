@@ -33,6 +33,9 @@ const (
 	Drop
 	Error
 	Grant
+	// Hint is a block comment which the database reads, either a MySQL
+	// executable comment "/*! */" or an optimizer hint "/*+ */".
+	Hint
 	Ident
 	Insert
 	OtherChar
@@ -64,6 +67,8 @@ func (t TokenType) String() string {
 		return "Error"
 	case Grant:
 		return "GRANT"
+	case Hint:
+		return "Hint"
 	case Ident:
 		return "Ident"
 	case Insert:
@@ -87,11 +92,24 @@ func (t TokenType) String() string {
 	}
 }
 
+// Gap describes what separates a token from the previous non-comment token.
+type Gap int
+
+const (
+	// GapNone means the token directly follows the previous token.
+	GapNone Gap = iota
+	// GapSpace means whitespace or comments without a newline precede the token.
+	GapSpace
+	// GapNewline means whitespace or comments with a newline precede the token.
+	GapNewline
+)
+
 // Token represents a single lexical item scanned.
 type Token struct {
 	Line int
 	Type TokenType
 	Val  string
+	Gap  Gap
 }
 
 func (t Token) String() string {
@@ -104,6 +122,7 @@ type Lexer struct {
 	line   int
 	pos    int
 	start  int
+	gap    Gap
 	tokens chan Token
 }
 
@@ -141,8 +160,27 @@ func (l *Lexer) current() string {
 }
 
 func (l *Lexer) emit(t TokenType, val string) {
-	l.tokens <- Token{Line: l.line, Type: t, Val: val}
+	l.tokens <- Token{Line: l.line, Type: t, Val: val, Gap: l.gap}
 	l.start = l.pos
+	if t == Comment {
+		l.widenGap(GapSpace)
+	} else {
+		l.gap = GapNone
+	}
+}
+
+func (l *Lexer) widenGap(g Gap) {
+	if g > l.gap {
+		l.gap = g
+	}
+}
+
+func (l *Lexer) whitespace(r rune) {
+	if r == '\n' {
+		l.widenGap(GapNewline)
+	} else {
+		l.widenGap(GapSpace)
+	}
 }
 
 func (l *Lexer) ignore() {
@@ -193,12 +231,16 @@ func lexInitial(l *Lexer) stateFn {
 			l.emit(EOF, "")
 			return nil
 		case isWhitespace(r):
+			l.whitespace(r)
 			for isWhitespace(l.peek()) {
-				l.next()
+				l.whitespace(l.next())
 			}
 			l.ignore()
 		case r == '-' && l.peek() == '-':
-			return lexLineComment
+			l.next() // second '-'
+			return lexLineComment(len("--"))
+		case r == '#' && l.atLineStart() && isHashCommentFollower(l.peek()):
+			return lexLineComment(len("#"))
 		case r == '/' && l.peek() == '*':
 			return lexBlockComment
 		case r == ';':
@@ -224,18 +266,35 @@ func lexInitial(l *Lexer) stateFn {
 	}
 }
 
-func lexLineComment(l *Lexer) stateFn {
-	l.next() // second '-'
-	for {
-		r := l.peek()
-		if r == '\n' || r == eof {
-			break
+func lexLineComment(introducer int) stateFn {
+	return func(l *Lexer) stateFn {
+		for {
+			r := l.peek()
+			if r == '\n' || r == eof {
+				break
+			}
+			l.next()
 		}
-		l.next()
+		l.emit(Comment, l.current()[introducer:])
+		return lexInitial
 	}
-	body := l.current()[2:] // strip '--' from current buffer
-	l.emit(Comment, body)
-	return lexInitial
+}
+
+func (l *Lexer) atLineStart() bool {
+	for i := l.start - 1; i >= 0; i-- {
+		switch l.input[i] {
+		case '\n':
+			return true
+		case ' ', '\t', '\r':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isHashCommentFollower(r rune) bool {
+	return r == eof || isWhitespace(r)
 }
 
 func lexBlockComment(l *Lexer) stateFn {
@@ -253,7 +312,12 @@ func lexBlockComment(l *Lexer) stateFn {
 			l.next() // consume '/'
 			depth--
 			if depth == 0 {
-				l.emit(Comment, l.current())
+				body := l.current()
+				if strings.HasPrefix(body, "/*!") || strings.HasPrefix(body, "/*+") {
+					l.emit(Hint, body)
+				} else {
+					l.emit(Comment, body)
+				}
 				return lexInitial
 			}
 		}
