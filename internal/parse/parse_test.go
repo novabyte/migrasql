@@ -16,32 +16,198 @@ package parse
 
 import "testing"
 
-func TestParseKinds(t *testing.T) {
-	inputs := map[string]Kind{
-		`ALTER TABLE t ADD n text;`:                           KindAlter,
-		`COMMENT ON TABLE t IS 'x';`:                          KindComment,
-		`CREATE TABLE t (id int);`:                            KindCreate,
-		`DELETE FROM t;`:                                      KindDelete,
-		`DO $$ BEGIN PERFORM 1; END $$;`:                      KindDo,
-		`DROP TABLE t CASCADE;`:                               KindDrop,
-		`GRANT SELECT ON t TO app;`:                           KindGrant,
-		`INSERT INTO t VALUES (1);`:                           KindInsert,
-		`SELECT setval('s',1);`:                               KindSelect,
-		`TRUNCATE t;`:                                         KindTruncate,
-		`UPDATE t SET n='x';`:                                 KindUpdate,
-		`WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x;`: KindWith,
+func TestParseDirectives(t *testing.T) {
+	cases := []struct {
+		name              string
+		input             string
+		wantDirective     string
+		wantRemainder     string
+		wantNoTransaction bool
+		wantSkipped       bool
+		wantErr           bool
+	}{
+		{
+			name:        "empty comment",
+			input:       "-- ",
+			wantSkipped: true,
+		}, {
+			name:          "plain comment",
+			input:         "-- some comment.",
+			wantRemainder: "some comment.",
+			wantSkipped:   true,
+		}, {
+			name:          "migrate up single comment",
+			input:         "-- +migrate Up",
+			wantDirective: "Up",
+		}, {
+			name:          "migrate up hash comment",
+			input:         "# +migrate Up",
+			wantDirective: "Up",
+		}, {
+			name:          "migrate up single comment without prefix",
+			input:         " +migrate Up",
+			wantDirective: "Up",
+		}, {
+			name:    "migrate missing directive single comment",
+			input:   "-- +migrate",
+			wantErr: true,
+		}, {
+			name:    "migrate unknown directive single comment",
+			input:   "-- +migrate Sideways",
+			wantErr: true,
+		}, {
+			name:    "migrate directive with semicolon",
+			input:   "-- +migrate Down;",
+			wantErr: true,
+		}, {
+			name:              "migrate up notransaction single comment",
+			input:             "-- +migrate Up notransaction",
+			wantDirective:     "Up",
+			wantNoTransaction: true,
+		}, {
+			name:              "migrate up notransaction single comment extra",
+			input:             "-- +migrate Up notransaction some other unrelated text",
+			wantDirective:     "Up",
+			wantRemainder:     "some other unrelated text",
+			wantNoTransaction: true,
+		}, {
+			name:          "migrate up single comment extra",
+			input:         "-- +migrate Up some other unrelated text",
+			wantDirective: "Up",
+			wantRemainder: "some other unrelated text",
+		}, {
+			name:        "empty block comment",
+			input:       "/* */",
+			wantSkipped: true,
+		}, {
+			name:          "migrate up block comment",
+			input:         "/* +migrate Up */",
+			wantDirective: "Up",
+		}, {
+			name:              "migrate up notransaction block comment",
+			input:             "/* +migrate Up notransaction */",
+			wantDirective:     "Up",
+			wantNoTransaction: true,
+		}, {
+			name:          "migrate down single comment",
+			input:         "-- +migrate Down",
+			wantDirective: "Down",
+		}, {
+			name:          "migrate down lowercase single comment",
+			input:         "-- +migrate down",
+			wantDirective: "Down",
+		}, {
+			name:              "migrate down notransaction single comment",
+			input:             "-- +migrate Down notransaction",
+			wantDirective:     "Down",
+			wantNoTransaction: true,
+		},
 	}
-	for input, want := range inputs {
-		stmts, err := Parse(input)
-		if err != nil {
-			t.Fatalf("Parse(%q): %v", input, err)
-		}
-		if len(stmts) != 1 {
-			t.Fatalf("got %d statements, want 1", len(stmts))
-		}
-		if stmts[0].Kind != want {
-			t.Errorf("got kind %q, want %q", stmts[0].Kind, want)
-		}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			directive, remainder, notransaction, skipped, err := ParseDirective(tt.input)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("ParseDirective(%q): got nil, want error", tt.input)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseDirective(%q): %v", tt.input, err)
+			}
+			if directive != tt.wantDirective {
+				t.Errorf("got directive %q, want %q", directive, tt.wantDirective)
+			}
+			if remainder != tt.wantRemainder {
+				t.Errorf("got remainder %q, want %q", remainder, tt.wantRemainder)
+			}
+			if notransaction != tt.wantNoTransaction {
+				t.Errorf("got notransaction %t, want %t", notransaction, tt.wantNoTransaction)
+			}
+			if skipped != tt.wantSkipped {
+				t.Errorf("got skipped %t, want %t", skipped, tt.wantSkipped)
+			}
+		})
+	}
+}
+
+func TestParseKinds(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  Kind
+	}{
+		{
+			name:  "Alter statement",
+			input: "ALTER TABLE t ADD n text;",
+			want:  KindAlter,
+		}, {
+			name:  "Comment statement",
+			input: "COMMENT ON TABLE t IS 'x';",
+			want:  KindComment,
+		}, {
+			name:  "Create statement",
+			input: "CREATE TABLE t (id int);",
+			want:  KindCreate,
+		}, {
+			name:  "Delete statement",
+			input: "DELETE FROM t;",
+			want:  KindDelete,
+		}, {
+			name:  "Do statement",
+			input: "DO $$ BEGIN PERFORM 1; END $$;",
+			want:  KindDo,
+		}, {
+			name:  "Drop statement",
+			input: "DROP TABLE t CASCADE;",
+			want:  KindDrop,
+		}, {
+			name:  "Grant statement",
+			input: "GRANT SELECT ON t TO app;",
+			want:  KindGrant,
+		}, {
+			name:  "Insert statement",
+			input: "INSERT INTO t VALUES (1);",
+			want:  KindInsert,
+		}, {
+			name:  "Select statement",
+			input: "SELECT setval('s',1);",
+			want:  KindSelect,
+		}, {
+			name:  "Truncate statement",
+			input: "TRUNCATE t;",
+			want:  KindTruncate,
+		}, {
+			name:  "Update statement",
+			input: "UPDATE t SET n='x';",
+			want:  KindUpdate,
+		}, {
+			name:  "With statement",
+			input: "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x;",
+			want:  KindWith,
+		}, {
+			name:  "Hint before statement",
+			input: "/*+ SET_VAR(foreign_key_checks=OFF) */ INSERT INTO t VALUES (1);",
+			want:  KindInsert,
+		}, {
+			name:  "Executable comment statement",
+			input: "/*!40101 SET NAMES utf8mb4 */;",
+			want:  KindUnknown,
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			stmts, err := Parse(tt.input)
+			if err != nil {
+				t.Fatalf("Parse(%q): %v", tt.input, err)
+			}
+			if len(stmts) != 1 {
+				t.Fatalf("got %d statements, want 1", len(stmts))
+			}
+			if stmts[0].Kind != tt.want {
+				t.Errorf("got kind %q, want %q", stmts[0].Kind, tt.want)
+			}
+		})
 	}
 }
 
@@ -55,33 +221,33 @@ func TestParseStatements(t *testing.T) {
 		{
 			name: "migrate up/down",
 			input: `
--- +migrate Up
+				-- +migrate Up
 
-CREATE TABLE IF NOT EXISTS users (
-    create_time TIMESTAMPTZ NOT NULL DEFAULT now(),
-    id          UUID        NOT NULL,
+				CREATE TABLE IF NOT EXISTS users (
+					create_time TIMESTAMPTZ NOT NULL DEFAULT now(),
+					id          UUID        NOT NULL,
 
-    PRIMARY KEY (id)
-);
+					PRIMARY KEY (id)
+				);
 
--- +migrate Down
+				-- +migrate Down
 
-DROP TABLE IF EXISTS users;
-`,
+				DROP TABLE IF EXISTS users;
+			`,
 			wants: []Kind{KindCreate, KindDrop},
 		}, {
 			name: "migrate up only",
 			input: `
--- +migrate Up
-SELECT 1;
-`,
+				-- +migrate Up
+				SELECT 1;
+			`,
 			wants: []Kind{KindSelect},
 		}, {
 			name: "migrate down only",
 			input: `
--- +migrate Down
-TRUNCATE users;
-`,
+				-- +migrate Down
+				TRUNCATE users;
+			`,
 			wants: []Kind{KindTruncate},
 		}, {
 			name:  "empty script",
@@ -90,12 +256,79 @@ TRUNCATE users;
 		}, {
 			name: "only comments",
 			input: `
--- +migrate Up
--- some comment.
--- +migrate Down
--- some other comment.
-`,
+				-- +migrate Up
+				-- some comment.
+				-- +migrate Down
+				-- some other comment.
+			`,
 			wants: []Kind{KindUnknown},
+		}, {
+			name: "semicolon in comment directive",
+			input: `
+				-- +migrate Up
+
+				CREATE TABLE foo ( id UUID PRIMARY KEY );
+
+				-- +migrate Down;
+
+				DROP TABLE foo;
+			`,
+			wants:   []Kind{KindCreate, KindDrop},
+			wantErr: true,
+		}, {
+			name:    "unexpected semicolon with remaining input",
+			input:   `; SELECT 1; SELECT 2;`,
+			wantErr: true,
+		}, {
+			name: "invalid directive with remaining input",
+			input: `
+				-- +migrate Sideways
+				SELECT 1;
+				SELECT 2;
+			`,
+			wantErr: true,
+		}, {
+			name: "block comment directives",
+			input: `
+				/* +migrate Up notransaction */
+				CREATE INDEX CONCURRENTLY idx ON users (id);
+				/* +migrate Down */
+				DROP INDEX idx;
+			`,
+			wants: []Kind{KindCreate, KindDrop},
+		}, {
+			name: "hash comments with apostrophes",
+			input: `
+				# +migrate Up
+				# don't split this
+				CREATE TABLE a (id int);
+				# it's fine
+				CREATE TABLE b (id int);
+			`,
+			wants: []Kind{KindCreate, KindCreate},
+		}, {
+			name: "hash comment directive is validated",
+			input: `
+				# +migrate Down;
+				TRUNCATE a;
+			`,
+			wantErr: true,
+		}, {
+			name: "postgres hash operators at line start",
+			input: `
+				SELECT data
+				#>> '{a}' FROM t;
+				SELECT 1;
+			`,
+			wants: []Kind{KindSelect, KindSelect},
+		}, {
+			name: "mysqldump executable comments",
+			input: `
+				/*!40101 SET NAMES utf8mb4 */;
+				CREATE TABLE t (id int) ENGINE=InnoDB /*!50100 PARTITION BY HASH(id) PARTITIONS 4 */;
+				/*!40101 SET character_set_client = @saved_cs_client */;
+			`,
+			wants: []Kind{KindUnknown, KindCreate, KindUnknown},
 		},
 	}
 	for _, tt := range cases {
@@ -103,6 +336,7 @@ TRUNCATE users;
 			stmts, err := Parse(tt.input)
 			if tt.wantErr {
 				if err == nil {
+					t.Errorf("%s", stmts)
 					t.Fatalf("Parse(%q): got nil, want error", tt.input)
 				}
 				return
@@ -117,6 +351,117 @@ TRUNCATE users;
 				if stmts[i].Kind != want {
 					t.Errorf("got kind %q, want %q", stmts[i].Kind, want)
 				}
+			}
+		})
+	}
+}
+
+func TestStatementBody(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "single line",
+			input: "SELECT 1;",
+			want:  "SELECT 1",
+		}, {
+			name: "multi-line whitespace collapses",
+			input: `
+				CREATE TABLE IF NOT EXISTS users (
+					create_time TIMESTAMPTZ NOT NULL DEFAULT now(),
+					id          UUID        NOT NULL,
+
+					PRIMARY KEY (id)
+				);
+			`,
+			want: "CREATE TABLE IF NOT EXISTS users ( create_time TIMESTAMPTZ NOT NULL DEFAULT now(), id UUID NOT NULL, PRIMARY KEY (id) )",
+		}, {
+			name:  "line comment inside statement is dropped",
+			input: "CREATE TABLE t ( -- the id\n id int );",
+			want:  "CREATE TABLE t ( id int )",
+		}, {
+			name:  "line comment before separator is dropped",
+			input: "SELECT 1 -- , 2\n;",
+			want:  "SELECT 1",
+		}, {
+			name:  "block comment inside statement is dropped",
+			input: "SELECT /* columns */ a, /* nested /* comment */ */ b FROM t;",
+			want:  "SELECT a, b FROM t",
+		}, {
+			name:  "block comment between adjacent tokens keeps a separator",
+			input: "SELECT a/**/b FROM t;",
+			want:  "SELECT a b FROM t",
+		}, {
+			name:  "block comment between operator characters keeps a separator",
+			input: "SELECT 1 -/**/-1;",
+			want:  "SELECT 1 - -1",
+		}, {
+			name:  "multi-character numbers and operators stay intact",
+			input: "SELECT a::text FROM t WHERE x >= 10 AND y <> 2.5 AND z < -1;",
+			want:  "SELECT a::text FROM t WHERE x >= 10 AND y <> 2.5 AND z < -1",
+		}, {
+			name:  "string constants separated by a newline stay concatenated",
+			input: "SELECT 'foo'\n'bar';",
+			want:  "SELECT 'foo'\n'bar'",
+		}, {
+			name:  "string constants separated by a line comment and newline stay concatenated",
+			input: "SELECT 'foo' -- continued\n   'bar';",
+			want:  "SELECT 'foo'\n'bar'",
+		}, {
+			name:  "string constants separated by a space stay separated",
+			input: "SELECT 'foo' 'bar';",
+			want:  "SELECT 'foo' 'bar'",
+		}, {
+			name:  "newline before a non-string collapses",
+			input: "SELECT 'foo'\nAS x;",
+			want:  "SELECT 'foo' AS x",
+		}, {
+			name:  "string contents are preserved",
+			input: "INSERT INTO t VALUES ('a  -- b\n  c', E'd\\'  e', \"x  y\");",
+			want:  "INSERT INTO t VALUES ('a  -- b\n  c', E'd\\'  e', \"x  y\")",
+		}, {
+			name:  "dollar-quoted body is preserved",
+			input: "DO $$\nBEGIN\n  -- keep me\n  PERFORM 1;\nEND\n$$;",
+			want:  "DO $$\nBEGIN\n  -- keep me\n  PERFORM 1;\nEND\n$$",
+		}, {
+			name:  "comments before statement are not in body",
+			input: "-- +migrate Up\n/* note */\nSELECT 1;",
+			want:  "SELECT 1",
+		}, {
+			name:  "hash comments are dropped",
+			input: "CREATE TABLE t (\n  # the id, it's unique\n  id int\n);",
+			want:  "CREATE TABLE t ( id int )",
+		}, {
+			name:  "postgres hash operators are kept",
+			input: "SELECT 5 # 3, data #>> '{a}'\n#- '{b}' FROM t;",
+			want:  "SELECT 5 # 3, data #>> '{a}' #- '{b}' FROM t",
+		}, {
+			name:  "executable comments are kept",
+			input: "CREATE TABLE t (id int) ENGINE=InnoDB /*!50100 PARTITION BY HASH(id) PARTITIONS 4 */;",
+			want:  "CREATE TABLE t (id int) ENGINE=InnoDB /*!50100 PARTITION BY HASH(id) PARTITIONS 4 */",
+		}, {
+			name:  "executable comment statement is kept",
+			input: "/*!40101 SET NAMES utf8mb4 */;",
+			want:  "/*!40101 SET NAMES utf8mb4 */",
+		}, {
+			name:  "optimizer hints are kept",
+			input: "SELECT /*+ INDEX(t idx) */ a FROM t /* plain */;",
+			want:  "SELECT /*+ INDEX(t idx) */ a FROM t",
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			stmts, err := Parse(tt.input)
+			if err != nil {
+				t.Fatalf("Parse(%q): %v", tt.input, err)
+			}
+			if len(stmts) != 1 {
+				t.Fatalf("got %d statements, want 1", len(stmts))
+			}
+			if got := stmts[0].Body(); got != tt.want {
+				t.Errorf("got body %q, want %q", got, tt.want)
 			}
 		})
 	}

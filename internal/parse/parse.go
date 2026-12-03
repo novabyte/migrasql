@@ -17,6 +17,7 @@ package parse
 import (
 	"fmt"
 	"strings"
+	"unicode"
 )
 
 // Kind is the type of SQL statement which has been parsed.
@@ -141,12 +142,32 @@ type Statement struct {
 	Tokens   []Token
 }
 
-// Body returns the statement as its SQL text content.
+// Body returns the statement as compacted SQL text for execution. Comments are
+// dropped, except Hint comments which the database reads, and any whitespace
+// or comments between two tokens collapse to a single space. A newline is kept
+// between two string constants because Postgres concatenates string constants
+// which are separated by a newline. Tokens which are adjacent in the source
+// stay adjacent.
 func (s *Statement) Body() string {
-	var buf strings.Builder
-	for _, t := range s.Tokens {
+	var (
+		buf  strings.Builder
+		prev *Token
+	)
+	for i := range s.Tokens {
+		t := &s.Tokens[i]
+		if t.Type == Comment {
+			continue
+		}
+		if prev != nil {
+			switch {
+			case t.Gap == GapNewline && prev.Type == String && t.Type == String:
+				buf.WriteByte('\n')
+			case t.Gap != GapNone:
+				buf.WriteByte(' ')
+			}
+		}
 		buf.WriteString(t.Val)
-		buf.WriteRune(' ')
+		prev = t
 	}
 	return buf.String()
 }
@@ -163,11 +184,12 @@ func (s *Statement) String() string {
 }
 
 // Parse reads an input and parses it as SQL source into statements which carry
-// any comment lines which immediately precede them in source order.
+// any comment lines which immediately precede them in source order. Comments
+// which precede a statement are validated as migration directives.
 func Parse(input string) ([]Statement, error) {
 	lexer := NewLexer(input)
 	defer func() {
-		for t := lexer.NextToken(); t.Type != EOF; {
+		for lexer.NextToken().Type != EOF {
 		}
 	}()
 
@@ -179,8 +201,11 @@ func Parse(input string) ([]Statement, error) {
 	)
 	flush := func() {
 		kind := KindUnknown
-		if len(tokens) > 0 {
-			kind = kindOf(tokens[0].Val)
+		for _, t := range tokens {
+			if t.Type != Hint {
+				kind = kindOf(t.Val)
+				break
+			}
 		}
 		statements = append(statements, Statement{Kind: kind, Comments: comments, Tokens: tokens})
 		comments, tokens = nil, nil
@@ -200,6 +225,9 @@ func Parse(input string) ([]Statement, error) {
 			return statements, fmt.Errorf("parse: %s", t.Val)
 		case Comment:
 			if len(tokens) == 0 {
+				if _, _, _, _, err := ParseDirective(t.Val); err != nil {
+					return statements, fmt.Errorf("%w on line %d", err, t.Line)
+				}
 				comments = append(comments, t)
 			} else {
 				tokens = append(tokens, t)
@@ -213,4 +241,64 @@ func Parse(input string) ([]Statement, error) {
 			tokens = append(tokens, t)
 		}
 	}
+}
+
+const (
+	directiveMarker        = "+migrate"
+	directiveUp            = "Up"
+	directiveDown          = "Down"
+	directiveNoTransaction = "notransaction"
+)
+
+// ParseDirective reads a comment and parses it as a migration directive of the
+// form "+migrate Up|Down [notransaction] [text...]". The comment may be a line
+// comment with or without its leading "--" or "#" (the lexer strips it), or a
+// block comment including its "/*" and "*/" delimiters.
+//
+// The directive is returned as "Up" or "Down", and remainder holds any text
+// after it. If the comment is not a directive, skipped is true and remainder
+// holds the trimmed comment text. A comment which starts with "+migrate" but
+// is malformed returns an error.
+func ParseDirective(comment string) (directive, remainder string, notransaction, skipped bool, err error) {
+	input := comment
+	switch {
+	case strings.HasPrefix(input, "/*"):
+		input = strings.TrimSuffix(input[len("/*"):], "*/")
+	case strings.HasPrefix(input, "--"):
+		input = input[len("--"):]
+	case strings.HasPrefix(input, "#"):
+		input = input[len("#"):]
+	}
+	input = strings.TrimSpace(input)
+
+	marker, rest := nextField(input)
+	if marker != directiveMarker {
+		return "", input, false, true, nil
+	}
+
+	direction, rest := nextField(rest)
+	switch {
+	case direction == "":
+		return "", "", false, false, fmt.Errorf("parse: missing direction after %q", directiveMarker)
+	case strings.EqualFold(direction, directiveUp):
+		directive = directiveUp
+	case strings.EqualFold(direction, directiveDown):
+		directive = directiveDown
+	default:
+		return "", "", false, false, fmt.Errorf("parse: unknown direction %q after %q, want %q or %q", direction, directiveMarker, directiveUp, directiveDown)
+	}
+
+	if option, optionRest := nextField(rest); strings.EqualFold(option, directiveNoTransaction) {
+		notransaction = true
+		rest = optionRest
+	}
+	return directive, strings.TrimSpace(rest), notransaction, false, nil
+}
+
+func nextField(s string) (field, rest string) {
+	s = strings.TrimLeftFunc(s, unicode.IsSpace)
+	if i := strings.IndexFunc(s, unicode.IsSpace); i >= 0 {
+		return s[:i], s[i:]
+	}
+	return s, ""
 }
