@@ -6,15 +6,17 @@ on:
         paths:
         - "**/*.go"
         - "**/*_test.go"
-        - "go.mod"
-        - "go.sum"
+        - "**/go.mod"
+        - "**/go.sum"
+        - "testdata/**"
     push:
         branches: [ "main" ]
         paths:
         - "**/*.go"
         - "**/*_test.go"
-        - "go.mod"
-        - "go.sum"
+        - "**/go.mod"
+        - "**/go.sum"
+        - "testdata/**"
 
 jobs:
     test:
@@ -39,4 +41,8 @@ jobs:
                     ${{ runner.os }}-go-
 
         -   name: "Run tests"
+            run: go test ./...
+
+        -   name: "Run mocked database tests"
+            working-directory: tests
             run: go test ./...

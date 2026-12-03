@@ -589,6 +589,38 @@ func TestSortMigrations(t *testing.T) {
 			name:    "duplicate",
 			ids:     []string{"a.sql", "b.sql", "a.sql"},
 			wantErr: `duplicate migration ID "a.sql"`,
+		}, {
+			name:    "all allowed characters",
+			ids:     []string{"0002_Add-Users.v2.sql", "0001_a.sql"},
+			wantIDs: []string{"0001_a.sql", "0002_Add-Users.v2.sql"},
+		}, {
+			name:    "longest ID",
+			ids:     []string{strings.Repeat("a", maxIDLength)},
+			wantIDs: []string{strings.Repeat("a", maxIDLength)},
+		}, {
+			name:    "too long",
+			ids:     []string{strings.Repeat("a", maxIDLength+1)},
+			wantErr: "192 characters, the limit is 191",
+		}, {
+			name:    "space",
+			ids:     []string{"0001_add users.sql"},
+			wantErr: `contains ' '`,
+		}, {
+			name:    "quote",
+			ids:     []string{"0001_o'brien.sql"},
+			wantErr: `contains '\''`,
+		}, {
+			name:    "backslash",
+			ids:     []string{`0001_a\b.sql`},
+			wantErr: `contains '\\'`,
+		}, {
+			name:    "non-ascii",
+			ids:     []string{"0001_café.sql"},
+			wantErr: `contains 'é'`,
+		}, {
+			name:    "differ only in case",
+			ids:     []string{"0001_a.sql", "0002_b.sql", "0001_A.sql"},
+			wantErr: `"0001_A.sql" and "0001_a.sql" differ only in case`,
 		},
 	}
 

@@ -65,11 +65,13 @@ type Migration struct {
 // MigrationSource provides migrations.
 type MigrationSource interface {
 	// GetMigrations returns all available migrations in ascending order by
-	// ID, compared as plain text. IDs can be any non-empty text, but a
-	// timestamp or zero-padded number prefix such as "20260312120000_" or
-	// "0002_" is recommended to make the order clear. Numbered IDs whose text
-	// order contradicts their numbers, such as "10_a.sql" before "2_b.sql",
-	// are an error.
+	// ID, compared as plain text. An ID may only use ASCII letters, digits,
+	// '.', '_' and '-', can be at most 191 characters, and must be unique
+	// ignoring case, so it can be stored in the history table on every
+	// database. A timestamp or zero-padded number prefix such as
+	// "20260312120000_" or "0002_" is recommended to make the order clear.
+	// Numbered IDs whose text order contradicts their numbers, such as
+	// "10_a.sql" before "2_b.sql", are an error.
 	GetMigrations() ([]*Migration, error)
 }
 
@@ -221,9 +223,15 @@ func (m *MemoryMigrationSource) GetMigrations() ([]*Migration, error) {
 	return migrations, nil
 }
 
+// maxIDLength is the longest migration ID. It is the size of the id column in
+// the history table, which keeps the key within the 767 byte index limit of
+// older MySQL servers with four bytes a character.
+const maxIDLength = 191
+
 // sortMigrations sorts migrations by ID as plain text. It returns an error for
-// a nil migration, an empty ID, an ID used more than once, or two IDs which
-// start with digits where the text order puts the larger number first.
+// a nil migration, an invalid ID, IDs which are the same ignoring case, or two
+// IDs which start with digits where the text order puts the larger number
+// first.
 func sortMigrations(migrations []*Migration) error {
 	for i, migration := range migrations {
 		switch {
@@ -232,6 +240,9 @@ func sortMigrations(migrations []*Migration) error {
 		case migration.ID == "":
 			return fmt.Errorf("migrasql: migration at index %d has an empty ID", i)
 		}
+		if err := checkID(migration.ID); err != nil {
+			return err
+		}
 	}
 
 	slices.SortFunc(migrations, func(a, b *Migration) int {
@@ -239,10 +250,16 @@ func sortMigrations(migrations []*Migration) error {
 	})
 
 	var previous *Migration
-	for i, migration := range migrations {
-		if i > 0 && migration.ID == migrations[i-1].ID {
-			return fmt.Errorf("migrasql: duplicate migration ID %q", migration.ID)
+	seen := make(map[string]string, len(migrations))
+	for _, migration := range migrations {
+		folded := strings.ToLower(migration.ID)
+		if other, ok := seen[folded]; ok {
+			if other == migration.ID {
+				return fmt.Errorf("migrasql: duplicate migration ID %q", migration.ID)
+			}
+			return fmt.Errorf("migrasql: migration IDs %q and %q differ only in case", other, migration.ID)
 		}
+		seen[folded] = migration.ID
 		digits := leadingDigits(migration.ID)
 		if digits == "" {
 			continue
@@ -272,4 +289,18 @@ func leadingDigits(s string) string {
 		i++
 	}
 	return s[:i]
+}
+
+// checkID reports an ID which cannot be written into SQL as a plain string
+// literal on every database, or which is too long for the history table.
+func checkID(id string) error {
+	for _, r := range id {
+		if r != '.' && r != '_' && r != '-' && !('a' <= r && r <= 'z') && !('A' <= r && r <= 'Z') && !('0' <= r && r <= '9') {
+			return fmt.Errorf("migrasql: migration ID %q contains %q, IDs may only use ASCII letters, digits, '.', '_' and '-'", id, r)
+		}
+	}
+	if len(id) > maxIDLength {
+		return fmt.Errorf("migrasql: migration ID %q is %d characters, the limit is %d", id, len(id), maxIDLength)
+	}
+	return nil
 }
