@@ -15,10 +15,12 @@
 package migrasql
 
 import (
-	"embed"
+	"cmp"
 	"fmt"
+	"io/fs"
+	"os"
 	"path"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/novabyte/migrasql/internal/parse"
@@ -62,49 +64,82 @@ type Migration struct {
 
 // MigrationSource provides migrations.
 type MigrationSource interface {
-	// GetMigrations returns all available migrations in sorted order.
+	// GetMigrations returns all available migrations in ascending order by
+	// ID, compared as plain text. IDs can be any non-empty text, but a
+	// timestamp or zero-padded number prefix such as "20260312120000_" or
+	// "0002_" is recommended to make the order clear. Numbered IDs whose text
+	// order contradicts their numbers, such as "10_a.sql" before "2_b.sql",
+	// are an error.
 	GetMigrations() ([]*Migration, error)
 }
 
-var _ MigrationSource = (*EmbedMigrationSource)(nil)
+var _ MigrationSource = (*FSMigrationSource)(nil)
 
-// EmbedMigrationSource reads migrations embedded in an embed.FS.
-type EmbedMigrationSource struct {
-	// FileSystem is the embedded filesystem containing migration files.
-	FileSystem embed.FS
-	// RootDir is the directory inside FileSystem where migrations live.
+// FSMigrationSource reads migrations from the ".sql" files in a directory of
+// a filesystem, such as an embed.FS or the result of os.DirFS. Each file is
+// one migration and its filename is the migration ID. Subdirectories and
+// files without the ".sql" suffix are ignored.
+type FSMigrationSource struct {
+	// FileSystem is the filesystem containing migration files.
+	FileSystem fs.FS
+	// RootDir is the directory inside FileSystem where migrations live. An
+	// empty RootDir means the root of FileSystem.
 	RootDir string
 }
 
-// GetMigrations reads SQL files from the embedded filesystem RootDir and
-// returns them as a sorted slice of migrations in ASC by filename.
-func (m *EmbedMigrationSource) GetMigrations() ([]*Migration, error) {
-	migrations := make([]*Migration, 0)
-	dir, err := m.FileSystem.ReadDir(m.RootDir)
-	if err != nil {
-		return nil, err
+// GetMigrations reads and parses the SQL files in RootDir and returns them as
+// migrations sorted by ID.
+func (m *FSMigrationSource) GetMigrations() ([]*Migration, error) {
+	if m.FileSystem == nil {
+		return nil, fmt.Errorf("migrasql: FSMigrationSource has no FileSystem")
 	}
-	for _, file := range dir {
-		if !strings.HasSuffix(file.Name(), ".sql") {
+	root := path.Clean(m.RootDir)
+	entries, err := fs.ReadDir(m.FileSystem, root)
+	if err != nil {
+		return nil, fmt.Errorf("migrasql: %w", err)
+	}
+
+	migrations := make([]*Migration, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
 			continue
 		}
 
-		readFile, err := m.FileSystem.ReadFile(path.Join(m.RootDir, file.Name()))
+		data, err := fs.ReadFile(m.FileSystem, path.Join(root, entry.Name()))
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("migrasql: %w", err)
 		}
 
-		migration, err := parseMigration(file.Name(), string(readFile))
+		migration, err := parseMigration(entry.Name(), string(data))
 		if err != nil {
 			return nil, err
 		}
 		migrations = append(migrations, migration)
 	}
 
-	sort.Slice(migrations, func(i, j int) bool {
-		return migrations[i].ID < migrations[j].ID
-	})
+	if err := sortMigrations(migrations); err != nil {
+		return nil, err
+	}
 	return migrations, nil
+}
+
+var _ MigrationSource = (*DirMigrationSource)(nil)
+
+// DirMigrationSource reads migrations from the ".sql" files in a directory on
+// the local filesystem. It follows the same rules as FSMigrationSource.
+type DirMigrationSource struct {
+	// Dir is the path of the directory where migrations live.
+	Dir string
+}
+
+// GetMigrations reads and parses the SQL files in Dir and returns them as
+// migrations sorted by ID.
+func (m *DirMigrationSource) GetMigrations() ([]*Migration, error) {
+	if m.Dir == "" {
+		return nil, fmt.Errorf("migrasql: DirMigrationSource has no Dir")
+	}
+	source := &FSMigrationSource{FileSystem: os.DirFS(m.Dir)}
+	return source.GetMigrations()
 }
 
 // parseMigration builds a migration from SQL source text. Statements are
@@ -176,13 +211,65 @@ type MemoryMigrationSource struct {
 	Migrations []*Migration
 }
 
-// GetMigrations returns a sorted copy of the stored migrations in ASC by ID.
+// GetMigrations returns a copy of the stored migrations sorted by ID. The
+// order of Migrations is left unchanged.
 func (m *MemoryMigrationSource) GetMigrations() ([]*Migration, error) {
-	migrations := make([]*Migration, len(m.Migrations))
-	copy(migrations, m.Migrations)
-
-	sort.Slice(migrations, func(i, j int) bool {
-		return migrations[i].ID < migrations[j].ID
-	})
+	migrations := slices.Clone(m.Migrations)
+	if err := sortMigrations(migrations); err != nil {
+		return nil, err
+	}
 	return migrations, nil
+}
+
+// sortMigrations sorts migrations by ID as plain text. It returns an error for
+// a nil migration, an empty ID, an ID used more than once, or two IDs which
+// start with digits where the text order puts the larger number first.
+func sortMigrations(migrations []*Migration) error {
+	for i, migration := range migrations {
+		switch {
+		case migration == nil:
+			return fmt.Errorf("migrasql: migration at index %d is nil", i)
+		case migration.ID == "":
+			return fmt.Errorf("migrasql: migration at index %d has an empty ID", i)
+		}
+	}
+
+	slices.SortFunc(migrations, func(a, b *Migration) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+
+	var previous *Migration
+	for i, migration := range migrations {
+		if i > 0 && migration.ID == migrations[i-1].ID {
+			return fmt.Errorf("migrasql: duplicate migration ID %q", migration.ID)
+		}
+		digits := leadingDigits(migration.ID)
+		if digits == "" {
+			continue
+		}
+		if previous != nil && compareNumbers(leadingDigits(previous.ID), digits) > 0 {
+			return fmt.Errorf("migrasql: migration %q sorts before %q as text but has a larger number, pad numeric prefixes with zeros to the same width", previous.ID, migration.ID)
+		}
+		previous = migration
+	}
+	return nil
+}
+
+// compareNumbers compares two strings of decimal digits by the numbers they
+// form. They are compared as text after leading zeros are trimmed, so they can
+// be any length.
+func compareNumbers(a, b string) int {
+	a, b = strings.TrimLeft(a, "0"), strings.TrimLeft(b, "0")
+	if c := cmp.Compare(len(a), len(b)); c != 0 {
+		return c
+	}
+	return strings.Compare(a, b)
+}
+
+func leadingDigits(s string) string {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	return s[:i]
 }
