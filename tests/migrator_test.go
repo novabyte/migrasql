@@ -239,6 +239,67 @@ func TestExecDown(t *testing.T) {
 	finish(t, db, mock, true)
 }
 
+// TestExecDownLeavesPendingMigrations checks that Down only rolls back applied
+// migrations. A pending migration between applied ones must not have its Up
+// statements run, and its history must not change. The ordered expectations
+// fail on any statement for 0002_b.
+func TestExecDownLeavesPendingMigrations(t *testing.T) {
+	cases := []struct {
+		name string
+		opts migrasql.ExecOptions
+		want []string
+	}{
+		{name: "max", opts: migrasql.ExecOptions{Max: 1}, want: []string{"0003_c"}},
+		{name: "target", opts: migrasql.ExecOptions{Target: "0001_a"}, want: []string{"0003_c"}},
+		{name: "all", want: []string{"0003_c", "0001_a"}},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			db, mock := newMock(t)
+			expectPostgresSession(mock, pgxmock.NewRows(historyCol).
+				AddRow("0001_a", appliedAt(testNow), nil).
+				AddRow("0003_c", appliedAt(testNow.Add(time.Minute)), nil))
+			mock.ExpectBegin()
+			mock.ExpectExec("DELETE FROM a").WillReturnResult(oneRow)
+			mock.ExpectExec(deleteHistory("0003_c")).WillReturnResult(oneRow)
+			mock.ExpectCommit()
+			if slices.Contains(tt.want, "0001_a") {
+				mock.ExpectBegin()
+				mock.ExpectExec("DROP TABLE a").WillReturnResult(noRows)
+				mock.ExpectExec(deleteHistory("0001_a")).WillReturnResult(oneRow)
+				mock.ExpectCommit()
+			}
+			expectPostgresUnlock(mock)
+
+			done, err := migratorFor(db, migrasql.PostgresLock, testMigrations()).Exec(t.Context(), migrasql.Down, tt.opts)
+			if err != nil {
+				t.Fatalf("Exec() error = %v", err)
+			}
+			if got := ids(done); !slices.Equal(got, tt.want) {
+				t.Errorf("Exec() = %q, want %q", got, tt.want)
+			}
+			finish(t, db, mock, false)
+		})
+	}
+}
+
+func TestExecDownToLastApplied(t *testing.T) {
+	db, mock := newMock(t)
+	expectPostgresSession(mock, pgxmock.NewRows(historyCol).
+		AddRow("0001_a", appliedAt(testNow), nil).
+		AddRow("0002_b", appliedAt(testNow.Add(time.Minute)), nil))
+	expectPostgresUnlock(mock)
+
+	done, err := migratorFor(db, migrasql.PostgresLock, testMigrations()).Exec(t.Context(), migrasql.Down, migrasql.ExecOptions{Target: "0002_b"})
+	if err != nil {
+		t.Fatalf("Exec() error = %v", err)
+	}
+	if len(done) != 0 {
+		t.Errorf("Exec() = %q, want nothing rolled back", ids(done))
+	}
+	finish(t, db, mock, false)
+}
+
 func TestExecDirMigrationSource(t *testing.T) {
 	source := &migrasql.DirMigrationSource{Dir: "../testdata/migrations"}
 	migrations, err := source.GetMigrations()
@@ -253,10 +314,16 @@ func TestExecDirMigrationSource(t *testing.T) {
 	mock.ExpectCommit()
 	expectPostgresUnlock(mock)
 
+	var lines []int
 	migrator := &migrasql.Migrator{
 		DB:     db,
 		Lock:   migrasql.PostgresLock,
-		Source: &migrasql.DirMigrationSource{Dir: "../testdata/migrations"},
+		Source: source,
+		OnEvent: func(event migrasql.Event) {
+			if event.Kind == migrasql.EventStatement {
+				lines = append(lines, event.Line)
+			}
+		},
 	}
 	done, err := migrator.Exec(t.Context(), migrasql.Up, migrasql.ExecOptions{Max: 1})
 	if err != nil {
@@ -264,6 +331,9 @@ func TestExecDirMigrationSource(t *testing.T) {
 	}
 	if got, want := ids(done), []string{"001_create_users.sql"}; !slices.Equal(got, want) {
 		t.Errorf("Exec() = %q, want %q", got, want)
+	}
+	if want := []int{2}; !slices.Equal(lines, want) {
+		t.Errorf("statement event lines = %v, want %v", lines, want)
 	}
 	finish(t, db, mock, false)
 }
@@ -724,6 +794,324 @@ func TestConfigErrors(t *testing.T) {
 				t.Errorf("Exec() error = %v, want it to contain %q", err, tt.wantErr)
 			}
 		})
+	}
+	finish(t, db, mock, false)
+}
+
+func TestMark(t *testing.T) {
+	t.Run("up records without running statements", func(t *testing.T) {
+		db, mock := newMock(t)
+		expectPostgresSession(mock, pgxmock.NewRows(historyCol))
+		mock.ExpectBegin()
+		mock.ExpectExec(insertHistory(testMigration("0001_a"))).WillReturnResult(oneRow)
+		mock.ExpectCommit()
+		mock.ExpectBegin()
+		mock.ExpectExec(insertHistory(testMigration("0002_b"))).WillReturnResult(oneRow)
+		mock.ExpectCommit()
+		expectPostgresUnlock(mock)
+
+		done, err := migratorFor(db, migrasql.PostgresLock, testMigrations()).Mark(t.Context(), migrasql.Up, migrasql.ExecOptions{Target: "0002_b"})
+		if err != nil {
+			t.Fatalf("Mark() error = %v", err)
+		}
+		if got, want := ids(done), []string{"0001_a", "0002_b"}; !slices.Equal(got, want) {
+			t.Errorf("Mark() = %q, want %q", got, want)
+		}
+		finish(t, db, mock, false)
+	})
+
+	t.Run("down removes records of migrations without down statements", func(t *testing.T) {
+		migrations := testMigrations()
+		migrations[0].DownStatements = nil
+		db, mock := newMock(t)
+		expectPostgresSession(mock, pgxmock.NewRows(historyCol).AddRow("0001_a", appliedAt(testNow), nil))
+		mock.ExpectBegin()
+		mock.ExpectExec(deleteHistory("0001_a")).WillReturnResult(oneRow)
+		mock.ExpectCommit()
+		expectPostgresUnlock(mock)
+
+		done, err := migratorFor(db, migrasql.PostgresLock, migrations).Mark(t.Context(), migrasql.Down, migrasql.ExecOptions{})
+		if err != nil {
+			t.Fatalf("Mark() error = %v", err)
+		}
+		if got, want := ids(done), []string{"0001_a"}; !slices.Equal(got, want) {
+			t.Errorf("Mark() = %q, want %q", got, want)
+		}
+		finish(t, db, mock, false)
+	})
+}
+
+func TestExecDownWithoutDownStatements(t *testing.T) {
+	migrations := testMigrations()
+	migrations[0].DownStatements = nil
+	history := func() *pgxmock.Rows {
+		return pgxmock.NewRows(historyCol).AddRow("0001_a", appliedAt(testNow), nil)
+	}
+
+	t.Run("error", func(t *testing.T) {
+		db, mock := newMock(t)
+		expectPostgresSession(mock, history())
+		expectPostgresUnlock(mock)
+
+		_, err := migratorFor(db, migrasql.PostgresLock, migrations).Exec(t.Context(), migrasql.Down, migrasql.ExecOptions{Max: 1})
+		if err == nil || !strings.Contains(err.Error(), `migration "0001_a" has no Down statements`) {
+			t.Fatalf("Exec() error = %v, want no Down statements", err)
+		}
+		finish(t, db, mock, false)
+	})
+
+	t.Run("allowed", func(t *testing.T) {
+		db, mock := newMock(t)
+		expectPostgresSession(mock, history())
+		mock.ExpectBegin()
+		mock.ExpectExec(deleteHistory("0001_a")).WillReturnResult(oneRow)
+		mock.ExpectCommit()
+		expectPostgresUnlock(mock)
+
+		migrator := migratorFor(db, migrasql.PostgresLock, migrations)
+		migrator.AllowNoDown = true
+		if _, err := migrator.Exec(t.Context(), migrasql.Down, migrasql.ExecOptions{Max: 1}); err != nil {
+			t.Fatalf("Exec() error = %v", err)
+		}
+		finish(t, db, mock, false)
+	})
+}
+
+func TestEvents(t *testing.T) {
+	db, mock := newMock(t)
+	expectPostgresSession(mock, pgxmock.NewRows(historyCol).AddRow("0001_a", appliedAt(testNow), "edited"))
+	mock.ExpectExec("CREATE INDEX CONCURRENTLY b ON a (id)").WillReturnResult(noRows)
+	mock.ExpectExec(insertHistory(testMigration("0002_b"))).WillReturnResult(oneRow)
+	mock.ExpectBegin()
+	mock.ExpectExec("INSERT INTO a VALUES (1)").WillReturnError(errForced)
+	mock.ExpectRollback()
+	expectPostgresUnlock(mock)
+	mock.ExpectClose()
+
+	var got []string
+	migrator := migratorFor(db, migrasql.PostgresLock, testMigrations())
+	migrator.OnEvent = func(event migrasql.Event) {
+		got = append(got, describeEvent(event))
+		if (event.Kind == migrasql.EventFailed) != (event.Err != nil) {
+			t.Errorf("event %s has Err = %v", event.Kind, event.Err)
+		}
+		if event.Marked {
+			t.Errorf("event %s is marked, want Exec events", event.Kind)
+		}
+		if event.Kind == migrasql.EventStatement && event.Line != 0 {
+			t.Errorf("statement event has Line = %d, want 0 for a migration built in Go", event.Line)
+		}
+	}
+	done, err := migrator.Exec(t.Context(), migrasql.Up, migrasql.ExecOptions{})
+	if !errors.Is(err, errForced) {
+		t.Fatalf("Exec() error = %v, want %v", err, errForced)
+	}
+	if got, want := ids(done), []string{"0002_b"}; !slices.Equal(got, want) {
+		t.Errorf("Exec() = %q, want %q", got, want)
+	}
+	want := []string{
+		"lock waiting",
+		"locked",
+		"changed up 0001_a",
+		"started up 0002_b",
+		"statement up 0002_b 1 of 1: CREATE INDEX CONCURRENTLY b ON a (id)",
+		"completed up 0002_b",
+		"started up 0003_c",
+		"failed up 0003_c",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("events = %q, want %q", got, want)
+	}
+	finish(t, db, mock, true)
+}
+
+// describeEvent formats an event for comparing event sequences.
+func describeEvent(event migrasql.Event) string {
+	if event.Migration == nil {
+		return event.Kind.String()
+	}
+	text := event.Kind.String() + " " + event.Direction.String() + " " + event.Migration.ID
+	if event.Kind == migrasql.EventStatement {
+		text += fmt.Sprintf(" %d of %d: %s", event.StatementNumber, event.Statements, event.Statement)
+	}
+	return text
+}
+
+// TestLockEvents checks that every call which takes the lock reports the wait
+// and how long it took, and that nothing is reported without a lock.
+func TestLockEvents(t *testing.T) {
+	t.Run("status waits for the lock", func(t *testing.T) {
+		db, mock := newMock(t)
+		mock.ExpectExec(pgLock).WithArgs(int64Arg{}).WillReturnResult(noRows).WillDelayFor(30 * time.Millisecond)
+		mock.ExpectQuery(probeHistory).WillReturnError(errNoTable)
+		expectPostgresUnlock(mock)
+
+		var events []migrasql.Event
+		migrator := migratorFor(db, migrasql.PostgresLock, testMigrations())
+		migrator.OnEvent = func(event migrasql.Event) { events = append(events, event) }
+		if _, err := migrator.Status(t.Context()); err != nil {
+			t.Fatalf("Status() error = %v", err)
+		}
+		if len(events) != 2 || events[0].Kind != migrasql.EventLockWaiting || events[1].Kind != migrasql.EventLocked {
+			t.Fatalf("events = %v, want lock waiting then locked", events)
+		}
+		if events[1].Duration < 30*time.Millisecond {
+			t.Errorf("locked after %s, want at least the 30ms wait", events[1].Duration)
+		}
+		finish(t, db, mock, false)
+	})
+
+	t.Run("without a lock", func(t *testing.T) {
+		db, mock := newMock(t)
+		mock.ExpectExec(createHistory).WillReturnResult(noRows)
+		mock.ExpectQuery(selectHistory).WillReturnRows(pgxmock.NewRows(historyCol))
+		mock.ExpectBegin()
+		mock.ExpectExec("CREATE TABLE a (id int)").WillReturnResult(noRows)
+		mock.ExpectExec(insertHistory(testMigration("0001_a"))).WillReturnResult(oneRow)
+		mock.ExpectCommit()
+
+		var got []string
+		migrator := migratorFor(db, nil, testMigrations()[:1])
+		migrator.OnEvent = func(event migrasql.Event) { got = append(got, describeEvent(event)) }
+		if _, err := migrator.Exec(t.Context(), migrasql.Up, migrasql.ExecOptions{}); err != nil {
+			t.Fatalf("Exec() error = %v", err)
+		}
+		want := []string{"started up 0001_a", "statement up 0001_a 1 of 1: CREATE TABLE a (id int)", "completed up 0001_a"}
+		if !slices.Equal(got, want) {
+			t.Errorf("events = %q, want %q", got, want)
+		}
+		finish(t, db, mock, false)
+	})
+}
+
+// TestNoTransactionClosesConnection checks that a connection which ran a
+// notransaction migration is closed after the lock is released, so session
+// state from the migration never reaches the pool, unless ReuseConnection is
+// set. Migrations which all run in transactions keep the connection pooled.
+func TestNoTransactionClosesConnection(t *testing.T) {
+	cases := []struct {
+		name      string
+		lock      migrasql.LockFunc
+		reuse     bool
+		discarded bool
+	}{
+		{name: "closed", lock: migrasql.PostgresLock, discarded: true},
+		{name: "closed without a lock", discarded: true},
+		{name: "reused", lock: migrasql.PostgresLock, reuse: true},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			db, mock := newMock(t)
+			if tt.lock != nil {
+				expectPostgresLock(mock)
+			}
+			mock.ExpectExec(createHistory).WillReturnResult(noRows)
+			mock.ExpectQuery(selectHistory).WillReturnRows(pgxmock.NewRows(historyCol))
+			mock.ExpectExec("CREATE INDEX CONCURRENTLY b ON a (id)").WillReturnResult(noRows)
+			mock.ExpectExec(insertHistory(testMigration("0002_b"))).WillReturnResult(oneRow)
+			if tt.lock != nil {
+				expectPostgresUnlock(mock)
+			}
+			if tt.discarded {
+				mock.ExpectClose()
+			}
+
+			migrator := migratorFor(db, tt.lock, testMigrations()[1:2])
+			migrator.ReuseConnection = tt.reuse
+			if _, err := migrator.Exec(t.Context(), migrasql.Up, migrasql.ExecOptions{}); err != nil {
+				t.Fatalf("Exec() error = %v", err)
+			}
+			finish(t, db, mock, tt.discarded)
+		})
+	}
+}
+
+// TestRejectChanged checks that RejectChanged stops Plan and Exec before any
+// statement runs or any migration event is reported, while Mark can still
+// remove the record of the changed migration.
+func TestRejectChanged(t *testing.T) {
+	history := func() *pgxmock.Rows {
+		return pgxmock.NewRows(historyCol).AddRow("0001_a", appliedAt(testNow), "edited")
+	}
+	const wantErr = `applied migration "0001_a" was changed after it was applied`
+	newMigrator := func(db *sql.DB, events *[]string) *migrasql.Migrator {
+		migrator := migratorFor(db, migrasql.PostgresLock, testMigrations())
+		migrator.RejectChanged = true
+		migrator.OnEvent = func(event migrasql.Event) {
+			*events = append(*events, describeEvent(event))
+		}
+		return migrator
+	}
+
+	t.Run("exec", func(t *testing.T) {
+		db, mock := newMock(t)
+		expectPostgresSession(mock, history())
+		expectPostgresUnlock(mock)
+
+		var events []string
+		done, err := newMigrator(db, &events).Exec(t.Context(), migrasql.Up, migrasql.ExecOptions{})
+		if err == nil || !strings.Contains(err.Error(), wantErr) {
+			t.Fatalf("Exec() error = %v, want %q", err, wantErr)
+		}
+		if want := []string{"lock waiting", "locked"}; len(done) != 0 || !slices.Equal(events, want) {
+			t.Errorf("Exec() = %q with events %q, want nothing run and only %q", ids(done), events, want)
+		}
+		finish(t, db, mock, false)
+	})
+
+	t.Run("plan", func(t *testing.T) {
+		db, mock := newMock(t)
+		expectPostgresLock(mock)
+		mock.ExpectQuery(probeHistory).WillReturnRows(pgxmock.NewRows(historyCol))
+		mock.ExpectQuery(selectHistory).WillReturnRows(history())
+		expectPostgresUnlock(mock)
+
+		var events []string
+		if _, err := newMigrator(db, &events).Plan(t.Context(), migrasql.Up, migrasql.ExecOptions{}); err == nil || !strings.Contains(err.Error(), wantErr) {
+			t.Fatalf("Plan() error = %v, want %q", err, wantErr)
+		}
+		finish(t, db, mock, false)
+	})
+
+	t.Run("mark", func(t *testing.T) {
+		db, mock := newMock(t)
+		expectPostgresSession(mock, history())
+		mock.ExpectBegin()
+		mock.ExpectExec(deleteHistory("0001_a")).WillReturnResult(oneRow)
+		mock.ExpectCommit()
+		expectPostgresUnlock(mock)
+
+		var events []string
+		done, err := newMigrator(db, &events).Mark(t.Context(), migrasql.Down, migrasql.ExecOptions{})
+		if err != nil {
+			t.Fatalf("Mark() error = %v", err)
+		}
+		if got, want := ids(done), []string{"0001_a"}; !slices.Equal(got, want) {
+			t.Errorf("Mark() = %q, want %q", got, want)
+		}
+		if want := []string{"lock waiting", "locked", "changed down 0001_a", "started down 0001_a", "completed down 0001_a"}; !slices.Equal(events, want) {
+			t.Errorf("events = %q, want %q", events, want)
+		}
+		finish(t, db, mock, false)
+	})
+}
+
+func TestStatementErrorNamesLine(t *testing.T) {
+	db, mock := newMock(t)
+	expectPostgresSession(mock, pgxmock.NewRows(historyCol))
+	mock.ExpectBegin()
+	mock.ExpectExec("CREATE TABLE users ( id bigint PRIMARY KEY, name text NOT NULL )").WillReturnError(errForced)
+	mock.ExpectRollback()
+	expectPostgresUnlock(mock)
+
+	migrator := &migrasql.Migrator{
+		DB:     db,
+		Lock:   migrasql.PostgresLock,
+		Source: &migrasql.DirMigrationSource{Dir: "../testdata/migrations"},
+	}
+	_, err := migrator.Exec(t.Context(), migrasql.Up, migrasql.ExecOptions{Max: 1})
+	if err == nil || !strings.Contains(err.Error(), "up 001_create_users.sql: statement 1 of 1 on line 2:") {
+		t.Fatalf("Exec() error = %v, want the statement's line", err)
 	}
 	finish(t, db, mock, false)
 }
