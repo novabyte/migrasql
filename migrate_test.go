@@ -16,6 +16,8 @@ package migrasql
 
 import (
 	"embed"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -241,6 +243,48 @@ func TestParseMigration(t *testing.T) {
 	;
 	`,
 			wantErr: true,
+		}, {
+			name: "sql-migrate statement markers ignored",
+			input: `
+	-- +migrate Up
+	-- +migrate StatementBegin
+	CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END $$ LANGUAGE plpgsql;
+	-- +migrate StatementEnd
+	-- +migrate statementbegin
+	CREATE TABLE t (id int);
+	-- +migrate StatementEnd
+
+	-- +migrate Down
+	DROP FUNCTION f;
+	`,
+			wantUp:   []string{"CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END $$ LANGUAGE plpgsql", "CREATE TABLE t (id int)"},
+			wantDown: []string{"DROP FUNCTION f"},
+		}, {
+			name: "statement markers do not count as up or down",
+			input: `
+	-- +migrate StatementBegin
+	-- +migrate StatementEnd
+	`,
+			wantErr: true,
+		}, {
+			name: "statement end inside a statement missing semicolon",
+			input: `
+	-- +migrate Up
+	-- +migrate StatementBegin
+	CREATE TABLE t (id int)
+	-- +migrate StatementEnd
+	`,
+			wantErr: true,
+		}, {
+			name: "trigger body kept whole",
+			input: `
+	-- +migrate Up
+	CREATE TRIGGER t_touch AFTER UPDATE ON t
+	BEGIN
+		UPDATE t SET touched = 1 WHERE id = NEW.id;
+	END;
+	`,
+			wantUp: []string{"CREATE TRIGGER t_touch AFTER UPDATE ON t BEGIN UPDATE t SET touched = 1 WHERE id = NEW.id; END"},
 		},
 	}
 
@@ -481,6 +525,40 @@ func TestDirMigrationSourceErrors(t *testing.T) {
 				t.Fatalf("GetMigrations() = %q, want error", migrationIDs(got))
 			}
 		})
+	}
+}
+
+// TestDirMigrationSourceSymlinks checks that a symbolic link to a file inside
+// Dir is read, while one which leads outside Dir is an error.
+func TestDirMigrationSourceSymlinks(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "migrations")
+	const migration = "-- +migrate Up\nSELECT 1;\n"
+	for _, name := range []string{filepath.Join(dir, "shared", "a.sql"), filepath.Join(base, "outside.sql")} {
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte(migration), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join("shared", "a.sql"), filepath.Join(dir, "001_inside.sql")); err != nil {
+		t.Skipf("symbolic links are not supported here: %v", err)
+	}
+
+	got, err := (&DirMigrationSource{Dir: dir}).GetMigrations()
+	if err != nil {
+		t.Fatalf("GetMigrations() with a link inside Dir error = %v", err)
+	}
+	if ids := migrationIDs(got); !slices.Equal(ids, []string{"001_inside.sql"}) {
+		t.Errorf("GetMigrations() = %q, want 001_inside.sql", ids)
+	}
+
+	if err := os.Symlink(filepath.Join("..", "outside.sql"), filepath.Join(dir, "002_outside.sql")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := (&DirMigrationSource{Dir: dir}).GetMigrations(); err == nil || !strings.Contains(err.Error(), "002_outside.sql") {
+		t.Fatalf("GetMigrations() with a link outside Dir = %q, %v, want an error naming the link", migrationIDs(got), err)
 	}
 }
 

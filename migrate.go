@@ -16,6 +16,8 @@ package migrasql
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io/fs"
 	"os"
@@ -60,6 +62,38 @@ type Migration struct {
 	NoTransactionDown bool
 	// NoTransactionUp, if true, runs UpStatements outside a DB transaction.
 	NoTransactionUp bool
+
+	// upLines and downLines hold the source line of each statement when the
+	// migration was read from a file, so errors can point at it.
+	upLines   []int
+	downLines []int
+}
+
+// Checksum returns the SHA-256 digest of UpStatements as 64 lowercase hex
+// digits. It is stored in the history table when the migration is applied, so
+// a later change to the Up statements can be reported. Statements read from
+// files are compacted first, so changes to comments and whitespace outside
+// strings do not change the checksum.
+func (m *Migration) Checksum() string {
+	h := sha256.New()
+	for _, statement := range m.UpStatements {
+		h.Write([]byte(statement))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// statementLine returns the source line of a statement, or zero when it is
+// not known.
+func (m *Migration) statementLine(direction MigrationDirection, index int) int {
+	lines := m.upLines
+	if direction == Down {
+		lines = m.downLines
+	}
+	if index < len(lines) {
+		return lines[index]
+	}
+	return 0
 }
 
 // MigrationSource provides migrations.
@@ -128,7 +162,9 @@ func (m *FSMigrationSource) GetMigrations() ([]*Migration, error) {
 var _ MigrationSource = (*DirMigrationSource)(nil)
 
 // DirMigrationSource reads migrations from the ".sql" files in a directory on
-// the local filesystem. It follows the same rules as FSMigrationSource.
+// the local filesystem. It follows the same rules as FSMigrationSource. Files
+// are read through an os.Root, so a symbolic link which leads outside Dir is
+// an error instead of being read.
 type DirMigrationSource struct {
 	// Dir is the path of the directory where migrations live.
 	Dir string
@@ -140,7 +176,12 @@ func (m *DirMigrationSource) GetMigrations() ([]*Migration, error) {
 	if m.Dir == "" {
 		return nil, fmt.Errorf("migrasql: DirMigrationSource has no Dir")
 	}
-	source := &FSMigrationSource{FileSystem: os.DirFS(m.Dir)}
+	root, err := os.OpenRoot(m.Dir)
+	if err != nil {
+		return nil, fmt.Errorf("migrasql: migrations directory: %w", err)
+	}
+	defer root.Close()
+	source := &FSMigrationSource{FileSystem: root.FS()}
 	return source.GetMigrations()
 }
 
@@ -149,7 +190,9 @@ func (m *DirMigrationSource) GetMigrations() ([]*Migration, error) {
 // them, in either order. The Up directive is required, the Down directive is
 // optional, and each may appear at most once. A section may be empty. SQL
 // before the first directive is an error, as is a directive inside a statement,
-// which happens when the previous statement is missing its ';'.
+// which happens when the previous statement is missing its ';'. The
+// sql-migrate directives "StatementBegin" and "StatementEnd" are accepted and
+// ignored, because statements are split without them.
 func parseMigration(id, input string) (*Migration, error) {
 	statements, err := parse.Parse(input)
 	if err != nil {
@@ -157,7 +200,10 @@ func parseMigration(id, input string) (*Migration, error) {
 	}
 
 	migration := &Migration{ID: id}
-	var current *[]string
+	var (
+		current      *[]string
+		currentLines *[]int
+	)
 	directiveLines := make(map[string]int, 2)
 	for _, statement := range statements {
 		for _, comment := range statement.Comments {
@@ -165,7 +211,7 @@ func parseMigration(id, input string) (*Migration, error) {
 			if err != nil {
 				return nil, fmt.Errorf("migrasql: %s: %w on line %d", id, err, comment.Line)
 			}
-			if skipped {
+			if skipped || directive == "StatementBegin" || directive == "StatementEnd" {
 				continue
 			}
 			if line, ok := directiveLines[directive]; ok {
@@ -175,10 +221,10 @@ func parseMigration(id, input string) (*Migration, error) {
 			switch directive {
 			case "Up":
 				migration.NoTransactionUp = notransaction
-				current = &migration.UpStatements
+				current, currentLines = &migration.UpStatements, &migration.upLines
 			case "Down":
 				migration.NoTransactionDown = notransaction
-				current = &migration.DownStatements
+				current, currentLines = &migration.DownStatements, &migration.downLines
 			}
 		}
 
@@ -197,6 +243,7 @@ func parseMigration(id, input string) (*Migration, error) {
 			return nil, fmt.Errorf("migrasql: %s: statement on line %d is before any \"+migrate Up\" or \"+migrate Down\" directive", id, statement.Tokens[0].Line)
 		}
 		*current = append(*current, statement.Body())
+		*currentLines = append(*currentLines, statement.Tokens[0].Line)
 	}
 
 	if _, ok := directiveLines["Up"]; !ok {
