@@ -103,37 +103,6 @@ func kindOf(s string) Kind {
 	}
 }
 
-func kindTokenType(t TokenType) Kind {
-	switch t {
-	case Alter:
-		return KindAlter
-	case Comment:
-		return KindComment
-	case Create:
-		return KindCreate
-	case Delete:
-		return KindDelete
-	case Do:
-		return KindDo
-	case Drop:
-		return KindDrop
-	case Grant:
-		return KindGrant
-	case Insert:
-		return KindInsert
-	case Select:
-		return KindSelect
-	case Truncate:
-		return KindTruncate
-	case Update:
-		return KindUpdate
-	case With:
-		return KindWith
-	default:
-		return KindUnknown
-	}
-}
-
 // Statement is a SQL statement with any comment lines which precede it in
 // source order.
 type Statement struct {
@@ -186,6 +155,11 @@ func (s *Statement) String() string {
 // Parse reads an input and parses it as SQL source into statements which carry
 // any comment lines which immediately precede them in source order. Comments
 // which precede a statement are validated as migration directives.
+//
+// Statements are split on ';', except inside the BEGIN ... END and CASE ...
+// END blocks of a routine body (CREATE TRIGGER, PROCEDURE, FUNCTION or EVENT),
+// where the inner ';' tokens stay part of the statement. COPY ... FROM STDIN is
+// an error because the data rows which follow it are not SQL.
 func Parse(input string) ([]Statement, error) {
 	lexer := NewLexer(input)
 	defer func() {
@@ -197,8 +171,12 @@ func Parse(input string) ([]Statement, error) {
 	var (
 		comments []Token // only comments before the first token; later comments are carried in tokens
 		tokens   []Token
+		blocks   blockTracker
 	)
-	flush := func() {
+	flush := func() error {
+		if line, ok := copyFromStdin(tokens); ok {
+			return fmt.Errorf("parse: COPY ... FROM STDIN on line %d is not supported, its data rows are not SQL", line)
+		}
 		kind := KindUnknown
 		for _, t := range tokens {
 			if t.Type != Hint {
@@ -207,7 +185,8 @@ func Parse(input string) ([]Statement, error) {
 			}
 		}
 		statements = append(statements, Statement{Kind: kind, Comments: comments, Tokens: tokens})
-		comments, tokens = nil, nil
+		comments, tokens, blocks = nil, nil, blockTracker{}
+		return nil
 	}
 
 	for {
@@ -215,7 +194,12 @@ func Parse(input string) ([]Statement, error) {
 		switch t.Type {
 		case EOF:
 			if len(tokens) > 0 {
-				flush()
+				if line, open := blocks.open(tokens); open {
+					return statements, fmt.Errorf("parse: unclosed BEGIN or CASE block starting on line %d", line)
+				}
+				if err := flush(); err != nil {
+					return statements, err
+				}
 			} else if len(comments) > 0 {
 				statements = append(statements, Statement{Comments: comments})
 			}
@@ -235,18 +219,253 @@ func Parse(input string) ([]Statement, error) {
 			if len(tokens) == 0 {
 				return statements, fmt.Errorf("parse: unexpected ';' on line %d", t.Line)
 			}
-			flush()
+			if _, open := blocks.open(tokens); open {
+				tokens = append(tokens, t)
+				continue
+			}
+			if err := flush(); err != nil {
+				return statements, err
+			}
 		default:
 			tokens = append(tokens, t)
 		}
 	}
 }
 
+// blockTracker follows the BEGIN ... END and CASE ... END blocks of a routine
+// body, so the ';' tokens inside it don't end the statement. Whether the
+// statement is a routine is decided at its first ';' (or the end of input),
+// because the routine's object type always comes before its body.
+type blockTracker struct {
+	decided bool
+	routine bool
+	scanned int   // tokens before this index have been counted
+	opens   []int // line of each open block, innermost last
+}
+
+// open counts the blocks in tokens which have not been seen yet and reports
+// whether a block is still open after them, with the line of the innermost
+// open block. It must be called with the same, growing, slice of tokens.
+func (b *blockTracker) open(tokens []Token) (int, bool) {
+	if !b.decided {
+		b.decided = true
+		b.scanned, b.routine = routineBody(tokens)
+	}
+	if !b.routine {
+		return 0, false
+	}
+	for b.scanned < len(tokens) {
+		i := b.scanned
+		b.scanned++
+		switch keyword(tokens, i) {
+		case "BEGIN", "CASE":
+			b.opens = append(b.opens, tokens[i].Line)
+		case "END":
+			// IF, LOOP, WHILE and REPEAT don't open a block, because MySQL
+			// also has an IF() function, so their END must not close one.
+			if j := nextSignificant(tokens, i+1); j >= 0 {
+				switch keyword(tokens, j) {
+				case "IF", "LOOP", "WHILE", "REPEAT":
+					b.scanned = j + 1
+					continue
+				case "CASE":
+					b.scanned = j + 1
+				}
+			}
+			if len(b.opens) > 0 {
+				b.opens = b.opens[:len(b.opens)-1]
+			}
+		}
+	}
+	if len(b.opens) == 0 {
+		return 0, false
+	}
+	return b.opens[len(b.opens)-1], true
+}
+
+// keyword returns the upper case word of tokens[i] if it is an Ident which
+// can be a keyword, or "" otherwise. A word directly after "." or a backtick is
+// a name, as in NEW.end or `end`.
+func keyword(tokens []Token, i int) string {
+	t := tokens[i]
+	if t.Type != Ident {
+		return ""
+	}
+	if t.Gap == GapNone && i > 0 {
+		if prev := tokens[i-1]; prev.Type == OtherChar && (prev.Val == "." || prev.Val == "`") {
+			return ""
+		}
+	}
+	return strings.ToUpper(t.Val)
+}
+
+func nextSignificant(tokens []Token, i int) int {
+	for ; i < len(tokens); i++ {
+		if tokens[i].Type != Comment && tokens[i].Type != Hint {
+			return i
+		}
+	}
+	return -1
+}
+
+// routineBody reports whether tokens start a CREATE statement for a TRIGGER,
+// PROCEDURE, FUNCTION or EVENT, and if so the index of the token after that
+// object type.
+func routineBody(tokens []Token) (int, bool) {
+	c := cursor{tokens: tokens}
+	if t, ok := c.next(); !ok || t.Type != Create {
+		return 0, false
+	}
+	for {
+		t, ok := c.next()
+		if !ok || t.Type != Ident {
+			return 0, false
+		}
+		switch strings.ToUpper(t.Val) {
+		case "OR":
+			if !c.word("REPLACE") {
+				return 0, false
+			}
+		case "TEMP", "TEMPORARY", "CONSTRAINT", "AGGREGATE":
+		case "DEFINER":
+			c.char("=")
+			if !c.user() {
+				return 0, false
+			}
+		case "TRIGGER", "PROCEDURE", "FUNCTION", "EVENT":
+			return c.pos, true
+		default:
+			return 0, false
+		}
+	}
+}
+
+// cursor reads the tokens of a statement head, skipping comments and hints.
+type cursor struct {
+	tokens []Token
+	pos    int
+}
+
+func (c *cursor) next() (Token, bool) {
+	i := nextSignificant(c.tokens, c.pos)
+	if i < 0 {
+		c.pos = len(c.tokens)
+		return Token{}, false
+	}
+	c.pos = i + 1
+	return c.tokens[i], true
+}
+
+func (c *cursor) peek() (Token, bool) {
+	i := nextSignificant(c.tokens, c.pos)
+	if i < 0 {
+		return Token{}, false
+	}
+	return c.tokens[i], true
+}
+
+func (c *cursor) word(w string) bool {
+	if t, ok := c.peek(); ok && t.Type == Ident && strings.EqualFold(t.Val, w) {
+		c.next()
+		return true
+	}
+	return false
+}
+
+func (c *cursor) char(ch string) bool {
+	if t, ok := c.peek(); ok && t.Type == OtherChar && t.Val == ch {
+		c.next()
+		return true
+	}
+	return false
+}
+
+// user reads a MySQL account name such as 'root'@'localhost', root@localhost,
+// `root`@`%`, CURRENT_USER or CURRENT_USER().
+func (c *cursor) user() bool {
+	if c.word("CURRENT_USER") {
+		if c.char("(") {
+			return c.char(")")
+		}
+		return true
+	}
+	if !c.userPart(false) {
+		return false
+	}
+	if c.char("@") {
+		return c.userPart(true)
+	}
+	return true
+}
+
+func (c *cursor) userPart(host bool) bool {
+	t, ok := c.next()
+	switch {
+	case !ok:
+		return false
+	case t.Type == String:
+		return true
+	case t.Type == OtherChar && t.Val == "`":
+		for {
+			t, ok := c.next()
+			if !ok {
+				return false
+			}
+			if t.Type == OtherChar && t.Val == "`" {
+				return true
+			}
+		}
+	case t.Type == Ident || (host && t.Type == OtherChar):
+		// An unquoted host such as 127.0.0.1 is lexed as several adjacent tokens.
+		for host && c.pos < len(c.tokens) {
+			next := c.tokens[c.pos]
+			if next.Gap != GapNone || (next.Type != Ident && next.Type != OtherChar) || next.Val == "`" {
+				break
+			}
+			c.pos++
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// copyFromStdin reports whether tokens are a COPY ... FROM STDIN statement,
+// and the line of its COPY.
+func copyFromStdin(tokens []Token) (int, bool) {
+	start := nextSignificant(tokens, 0)
+	if start < 0 || tokens[start].Type != Ident || !strings.EqualFold(tokens[start].Val, "COPY") {
+		return 0, false
+	}
+	var (
+		depth     int
+		afterFrom bool
+	)
+	for _, t := range tokens[start+1:] {
+		if t.Type == Comment || t.Type == Hint {
+			continue
+		}
+		word := t.Type == Ident && depth == 0
+		switch {
+		case t.Type == OtherChar && t.Val == "(":
+			depth++
+		case t.Type == OtherChar && t.Val == ")" && depth > 0:
+			depth--
+		case word && afterFrom && strings.EqualFold(t.Val, "STDIN"):
+			return tokens[start].Line, true
+		}
+		afterFrom = word && strings.EqualFold(t.Val, "FROM")
+	}
+	return 0, false
+}
+
 const (
-	directiveMarker        = "+migrate"
-	directiveUp            = "Up"
-	directiveDown          = "Down"
-	directiveNoTransaction = "notransaction"
+	directiveMarker         = "+migrate"
+	directiveUp             = "Up"
+	directiveDown           = "Down"
+	directiveStatementBegin = "StatementBegin"
+	directiveStatementEnd   = "StatementEnd"
+	directiveNoTransaction  = "notransaction"
 )
 
 // ParseDirective reads a comment and parses it as a migration directive of the
@@ -255,9 +474,14 @@ const (
 // block comment including its "/*" and "*/" delimiters.
 //
 // The directive is returned as "Up" or "Down", and remainder holds any text
-// after it. If the comment is not a directive, skipped is true and remainder
-// holds the trimmed comment text. A comment which starts with "+migrate" but
-// is malformed returns an error.
+// after it. The sql-migrate directives "+migrate StatementBegin" and
+// "+migrate StatementEnd" are also accepted and returned as "StatementBegin"
+// or "StatementEnd", with any text after them in remainder and notransaction
+// always false. They are not needed, because Parse splits routine bodies
+// itself, so callers may ignore them. Directions are matched without regard to
+// case. If the comment is not a directive, skipped is true and remainder holds
+// the trimmed comment text. A comment which starts with "+migrate" but is
+// malformed returns an error.
 func ParseDirective(comment string) (directive, remainder string, notransaction, skipped bool, err error) {
 	input := comment
 	switch {
@@ -283,8 +507,12 @@ func ParseDirective(comment string) (directive, remainder string, notransaction,
 		directive = directiveUp
 	case strings.EqualFold(direction, directiveDown):
 		directive = directiveDown
+	case strings.EqualFold(direction, directiveStatementBegin):
+		return directiveStatementBegin, strings.TrimSpace(rest), false, false, nil
+	case strings.EqualFold(direction, directiveStatementEnd):
+		return directiveStatementEnd, strings.TrimSpace(rest), false, false, nil
 	default:
-		return "", "", false, false, fmt.Errorf("parse: unknown direction %q after %q, want %q or %q", direction, directiveMarker, directiveUp, directiveDown)
+		return "", "", false, false, fmt.Errorf("parse: unknown direction %q after %q, want %q, %q, %q or %q", direction, directiveMarker, directiveUp, directiveDown, directiveStatementBegin, directiveStatementEnd)
 	}
 
 	if option, optionRest := nextField(rest); strings.EqualFold(option, directiveNoTransaction) {

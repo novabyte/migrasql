@@ -101,6 +101,40 @@ func TestParseDirectives(t *testing.T) {
 			input:             "-- +migrate Down notransaction",
 			wantDirective:     "Down",
 			wantNoTransaction: true,
+		}, {
+			name:          "migrate statement begin",
+			input:         "-- +migrate StatementBegin",
+			wantDirective: "StatementBegin",
+		}, {
+			name:          "migrate statement end",
+			input:         "-- +migrate StatementEnd",
+			wantDirective: "StatementEnd",
+		}, {
+			name:          "migrate statement begin lowercase",
+			input:         "-- +migrate statementbegin",
+			wantDirective: "StatementBegin",
+		}, {
+			name:          "migrate statement end uppercase hash comment",
+			input:         "# +migrate STATEMENTEND",
+			wantDirective: "StatementEnd",
+		}, {
+			name:          "migrate statement begin block comment",
+			input:         "/* +migrate StatementBegin */",
+			wantDirective: "StatementBegin",
+		}, {
+			name:          "migrate statement end extra",
+			input:         "-- +migrate StatementEnd  some other text ",
+			wantDirective: "StatementEnd",
+			wantRemainder: "some other text",
+		}, {
+			name:          "migrate statement begin notransaction is not an option",
+			input:         "-- +migrate StatementBegin notransaction",
+			wantDirective: "StatementBegin",
+			wantRemainder: "notransaction",
+		}, {
+			name:    "migrate statement end with semicolon",
+			input:   "-- +migrate StatementEnd;",
+			wantErr: true,
 		},
 	}
 	for _, tt := range cases {
@@ -213,10 +247,11 @@ func TestParseKinds(t *testing.T) {
 
 func TestParseStatements(t *testing.T) {
 	cases := []struct {
-		name    string
-		input   string
-		wantErr bool
-		wants   []Kind
+		name       string
+		input      string
+		wantErr    bool
+		wants      []Kind
+		wantBodies []string
 	}{
 		{
 			name: "migrate up/down",
@@ -329,6 +364,167 @@ func TestParseStatements(t *testing.T) {
 				/*!40101 SET character_set_client = @saved_cs_client */;
 			`,
 			wants: []Kind{KindUnknown, KindCreate, KindUnknown},
+		}, {
+			name: "sqlite trigger body",
+			input: `
+				CREATE TRIGGER t AFTER UPDATE ON users BEGIN UPDATE users SET a = 1; END;
+				SELECT 1;
+			`,
+			wants:      []Kind{KindCreate, KindSelect},
+			wantBodies: []string{"CREATE TRIGGER t AFTER UPDATE ON users BEGIN UPDATE users SET a = 1; END", "SELECT 1"},
+		}, {
+			name: "sqlite temp trigger with case expression",
+			input: `
+				create temp trigger if not exists t before insert on users
+				begin
+					select case when new.a < 0 then raise(abort, 'negative') end;
+					insert into log values (new.a);
+				end;
+				select 1;
+			`,
+			wants: []Kind{KindCreate, KindSelect},
+		}, {
+			name: "mysql procedure with definer and nested blocks",
+			input: `
+				CREATE DEFINER=` + "`root`@`%`" + ` PROCEDURE p(IN n INT)
+				BEGIN
+					DECLARE i INT DEFAULT 0;
+					outer_loop: LOOP
+						SET i = i + 1;
+						IF i > n THEN
+							LEAVE outer_loop;
+						END IF;
+					END LOOP outer_loop;
+					CASE n
+						WHEN 1 THEN SELECT 'one';
+						ELSE BEGIN
+							SELECT CASE WHEN i > 1 THEN 'many' ELSE 'few' END;
+						END;
+					END CASE;
+					WHILE i > 0 DO
+						SET i = i - 1;
+					END WHILE;
+					REPEAT
+						SET i = IF(i > 0, i, 0) + 1;
+					UNTIL i >= n END /* done */ REPEAT;
+				END;
+				SELECT 1;
+			`,
+			wants: []Kind{KindCreate, KindSelect},
+		}, {
+			name: "mysql definer forms",
+			input: `
+				CREATE DEFINER='root'@'localhost' TRIGGER a BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.x = 1; END;
+				CREATE DEFINER = root@localhost PROCEDURE b() BEGIN SELECT 1; END;
+				CREATE DEFINER=app@127.0.0.1 FUNCTION c() RETURNS INT DETERMINISTIC BEGIN RETURN 1; END;
+				CREATE DEFINER=CURRENT_USER EVENT d ON SCHEDULE EVERY 1 DAY DO BEGIN DELETE FROM t; DELETE FROM u; END;
+				CREATE OR REPLACE DEFINER=CURRENT_USER() AGGREGATE FUNCTION e(x INT) RETURNS INT BEGIN RETURN 1; END;
+				CREATE DEFINER="root"@"%" PROCEDURE f() BEGIN SELECT 1; END;
+			`,
+			wants: []Kind{KindCreate, KindCreate, KindCreate, KindCreate, KindCreate, KindCreate},
+		}, {
+			name: "definer view is not a routine",
+			input: `
+				CREATE DEFINER=root@localhost SQL SECURITY DEFINER VIEW v AS SELECT 1 AS begin_at;
+				SELECT 2;
+			`,
+			wants: []Kind{KindCreate, KindSelect},
+		}, {
+			name: "postgres begin atomic",
+			input: `
+				CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;
+				CREATE OR REPLACE PROCEDURE p() LANGUAGE sql
+				BEGIN ATOMIC
+					INSERT INTO t VALUES (1);
+				END;
+			`,
+			wants: []Kind{KindCreate, KindCreate},
+			wantBodies: []string{
+				"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END",
+				"CREATE OR REPLACE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (1); END",
+			},
+		}, {
+			name: "postgres return case",
+			input: `
+				CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql RETURN CASE WHEN x > 0 THEN 1 ELSE 0 END;
+				SELECT 1;
+			`,
+			wants: []Kind{KindCreate, KindSelect},
+		}, {
+			name: "postgres triggers without bodies",
+			input: `
+				CREATE TRIGGER a BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();
+				CREATE CONSTRAINT TRIGGER b AFTER INSERT ON t DEFERRABLE FOR EACH ROW EXECUTE FUNCTION f();
+				CREATE EVENT TRIGGER c ON ddl_command_start EXECUTE FUNCTION f();
+				SELECT 1;
+			`,
+			wants: []Kind{KindCreate, KindCreate, KindCreate, KindSelect},
+		}, {
+			name: "postgres dollar-quoted function",
+			input: `
+				CREATE FUNCTION add(a integer, b integer) RETURNS integer AS $$
+				BEGIN
+					RETURN a + b;
+				END;
+				$$ LANGUAGE plpgsql;
+				SELECT 1;
+			`,
+			wants: []Kind{KindCreate, KindSelect},
+		}, {
+			name: "top-level transaction statements split",
+			input: `
+				BEGIN;
+				CREATE TABLE t (id int);
+				COMMIT;
+				begin;
+				SELECT CASE WHEN true THEN 1 END;
+				END;
+			`,
+			wants:      []Kind{KindUnknown, KindCreate, KindUnknown, KindUnknown, KindSelect, KindUnknown},
+			wantBodies: []string{"BEGIN", "CREATE TABLE t (id int)", "COMMIT", "begin", "SELECT CASE WHEN true THEN 1 END", "END"},
+		}, {
+			name: "end after dot or backtick is a name",
+			input: `
+				CREATE TRIGGER t AFTER INSERT ON x BEGIN UPDATE y SET a = NEW.end, ` + "`end`" + ` = 1; END;
+				SELECT 1;
+			`,
+			wants: []Kind{KindCreate, KindSelect},
+		}, {
+			name:    "unclosed trigger body",
+			input:   "CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT 1;",
+			wantErr: true,
+		}, {
+			name: "unclosed case in procedure body",
+			input: `
+				CREATE PROCEDURE p() BEGIN CASE x WHEN 1 THEN SELECT 1; END;
+				SELECT 1;
+			`,
+			wantErr: true,
+		}, {
+			name: "copy from stdin",
+			input: `
+				COPY t (a, b) FROM STDIN WITH (FORMAT csv);
+				1,2
+				\.
+			`,
+			wantErr: true,
+		}, {
+			name:    "copy from stdin lowercase at end of input",
+			input:   "copy t from stdin",
+			wantErr: true,
+		}, {
+			name: "copy from file and to stdout",
+			input: `
+				COPY t FROM '/tmp/t.csv';
+				COPY t TO STDOUT;
+				COPY (SELECT * FROM stdin) TO STDOUT;
+			`,
+			wants: []Kind{KindUnknown, KindUnknown, KindUnknown},
+		}, {
+			name:       "dollar inside identifier",
+			input:      "SELECT a$b$ FROM t; SELECT $$a$$;",
+			wants:      []Kind{KindSelect, KindSelect},
+			wantBodies: []string{"SELECT a$b$ FROM t", "SELECT $$a$$"},
 		},
 	}
 	for _, tt := range cases {
@@ -351,6 +547,48 @@ func TestParseStatements(t *testing.T) {
 				if stmts[i].Kind != want {
 					t.Errorf("got kind %q, want %q", stmts[i].Kind, want)
 				}
+			}
+			for i, want := range tt.wantBodies {
+				if got := stmts[i].Body(); got != want {
+					t.Errorf("statement %d: got body %q, want %q", i, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestParseErrors(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "unclosed begin",
+			input: "SELECT 1;\nCREATE TRIGGER t AFTER INSERT ON x\nBEGIN\n  SELECT 1;\n",
+			want:  "parse: unclosed BEGIN or CASE block starting on line 3",
+		}, {
+			name:  "unclosed innermost block",
+			input: "CREATE PROCEDURE p()\nBEGIN\n  CASE x\n  WHEN 1 THEN SELECT 1;\n  END;\n",
+			want:  "parse: unclosed BEGIN or CASE block starting on line 2",
+		}, {
+			name:  "unclosed nested begin",
+			input: "CREATE PROCEDURE p()\nBEGIN\n  BEGIN\n    SELECT 1;\nEND;\n",
+			want:  "parse: unclosed BEGIN or CASE block starting on line 2",
+		}, {
+			name:  "copy from stdin",
+			input: "SELECT 1;\nCOPY t FROM STDIN;\n1\tfoo\n\\.\n",
+			want:  "parse: COPY ... FROM STDIN on line 2 is not supported, its data rows are not SQL",
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Parse(tt.input)
+			if err == nil {
+				t.Fatalf("Parse(%q): got nil, want error %q", tt.input, tt.want)
+			}
+			if err.Error() != tt.want {
+				t.Errorf("got error %q, want %q", err, tt.want)
 			}
 		})
 	}
@@ -449,6 +687,26 @@ func TestStatementBody(t *testing.T) {
 			name:  "optimizer hints are kept",
 			input: "SELECT /*+ INDEX(t idx) */ a FROM t /* plain */;",
 			want:  "SELECT /*+ INDEX(t idx) */ a FROM t",
+		}, {
+			name:  "trigger body keeps inner semicolons",
+			input: "CREATE TRIGGER t AFTER UPDATE ON users BEGIN UPDATE users SET a = 1; END;",
+			want:  "CREATE TRIGGER t AFTER UPDATE ON users BEGIN UPDATE users SET a = 1; END",
+		}, {
+			name:  "trigger body drops comments and collapses whitespace",
+			input: "CREATE TRIGGER t\nAFTER INSERT ON x\nBEGIN\n  -- copy it\n  INSERT INTO y VALUES (NEW.end) ;\n  DELETE FROM z;\nEND;",
+			want:  "CREATE TRIGGER t AFTER INSERT ON x BEGIN INSERT INTO y VALUES (NEW.end) ; DELETE FROM z; END",
+		}, {
+			name:  "mysql procedure with definer",
+			input: "CREATE DEFINER='root'@'localhost' PROCEDURE p()\nBEGIN\n  IF 1 THEN SELECT 1; END IF;\nEND;",
+			want:  "CREATE DEFINER='root'@'localhost' PROCEDURE p() BEGIN IF 1 THEN SELECT 1; END IF; END",
+		}, {
+			name:  "postgres begin atomic",
+			input: "CREATE FUNCTION f() RETURNS int LANGUAGE sql\nBEGIN ATOMIC\n  SELECT 1;\n  SELECT 2;\nEND;",
+			want:  "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END",
+		}, {
+			name:  "dollar inside identifier",
+			input: "SELECT a$b$, x$1 FROM t WHERE y = $1;",
+			want:  "SELECT a$b$, x$1 FROM t WHERE y = $1",
 		},
 	}
 	for _, tt := range cases {

@@ -187,7 +187,7 @@ func (l *Lexer) ignore() {
 	l.start = l.pos
 }
 
-func (l *Lexer) errorf(format string, args ...interface{}) stateFn {
+func (l *Lexer) errorf(format string, args ...any) stateFn {
 	l.tokens <- Token{Line: l.line, Type: Error, Val: fmt.Sprintf(format, args...)}
 	return nil
 }
@@ -256,12 +256,14 @@ func lexInitial(l *Lexer) stateFn {
 			if delim, ok := l.lexDollarOpen(); ok {
 				return lexDollarString(delim)
 			}
-			l.emit(OtherChar, string(r))
+			l.emit(OtherChar, l.current())
 		case isIdentStart(r):
 			l.backup()
 			return lexIdentOrKeyword
 		default:
-			l.emit(OtherChar, string(r))
+			// The source text rather than string(r), so an invalid UTF-8 byte
+			// is passed through unchanged instead of becoming U+FFFD.
+			l.emit(OtherChar, l.current())
 		}
 	}
 }
@@ -381,7 +383,7 @@ func (l *Lexer) lexDollarOpen() (string, bool) {
 	mark := l.pos
 	if isIdentStart(l.peek()) {
 		l.next()
-		for isIdentContinue(l.peek()) {
+		for isDollarTagContinue(l.peek()) {
 			l.next()
 		}
 	}
@@ -446,7 +448,14 @@ func lexIdentOrKeyword(l *Lexer) stateFn {
 	return lexInitial
 }
 
+// isIdentContinue includes '$' because Postgres reads a '$' after an
+// identifier character as part of the identifier, so "a$b$" is a name and does
+// not open a dollar quote.
 func isIdentContinue(r rune) bool {
+	return isDollarTagContinue(r) || r == '$'
+}
+
+func isDollarTagContinue(r rune) bool {
 	return isIdentStart(r) || (r >= '0' && r <= '9')
 }
 

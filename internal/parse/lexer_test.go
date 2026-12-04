@@ -261,6 +261,8 @@ func TestUnclosed(t *testing.T) {
 		`E'abc`,
 		`"abc`,
 		`$$abc`,
+		`$a$b`,
+		`SELECT $tag$x`,
 		`/* abc`,
 		`/* a /* b */`,
 	}
@@ -357,5 +359,83 @@ func TestHintComment(t *testing.T) {
 		if tokens[0].Type != want || tokens[0].Val != input {
 			t.Errorf("got %s, want %s with val %q", tokens[0], want, input)
 		}
+	}
+}
+
+func TestIdentDollar(t *testing.T) {
+	type tok struct {
+		typ TokenType
+		val string
+	}
+	cases := []struct {
+		name  string
+		input string
+		want  []tok
+	}{
+		{
+			name:  "dollar inside identifier",
+			input: "a$b$",
+			want:  []tok{{Ident, "a$b$"}},
+		}, {
+			name:  "dollar ends identifier",
+			input: "SELECT a$ FROM t",
+			want:  []tok{{Select, "SELECT"}, {Ident, "a$"}, {Ident, "FROM"}, {Ident, "t"}},
+		}, {
+			name:  "dollar and digit inside identifier",
+			input: "x$1",
+			want:  []tok{{Ident, "x$1"}},
+		}, {
+			name:  "keyword followed by dollar is an identifier",
+			input: "select$x",
+			want:  []tok{{Ident, "select$x"}},
+		}, {
+			name:  "positional parameter",
+			input: "x = $1",
+			want:  []tok{{Ident, "x"}, {OtherChar, "="}, {OtherChar, "$"}, {OtherChar, "1"}},
+		}, {
+			name:  "parameter directly after operator",
+			input: "x=$1",
+			want:  []tok{{Ident, "x"}, {OtherChar, "="}, {OtherChar, "$"}, {OtherChar, "1"}},
+		}, {
+			name:  "empty dollar tag",
+			input: "SELECT $$a$$",
+			want:  []tok{{Select, "SELECT"}, {String, "$$a$$"}},
+		}, {
+			name:  "named dollar tag",
+			input: "$tag$a$b$tag$",
+			want:  []tok{{String, "$tag$a$b$tag$"}},
+		}, {
+			name:  "dollar tag stops at the next dollar",
+			input: "$a$b$a$",
+			want:  []tok{{String, "$a$b$a$"}},
+		}, {
+			name:  "dollar quote after space",
+			input: "AS $f$ x $f$",
+			want:  []tok{{Ident, "AS"}, {String, "$f$ x $f$"}},
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			tokens := lex(tt.input)
+			if last := tokens[len(tokens)-1]; last.Type != EOF {
+				t.Fatalf("lex(%q): last token %s, want EOF", tt.input, last)
+			}
+			tokens = tokens[:len(tokens)-1]
+			if len(tokens) != len(tt.want) {
+				t.Fatalf("lex(%q): got %d tokens %v, want %d", tt.input, len(tokens), tokens, len(tt.want))
+			}
+			for i, want := range tt.want {
+				if tokens[i].Type != want.typ || tokens[i].Val != want.val {
+					t.Errorf("token %d: got %s, want %s %q", i, tokens[i], want.typ, want.val)
+				}
+			}
+		})
+	}
+}
+
+func TestOtherCharInvalidUTF8(t *testing.T) {
+	tokens := lex("a\xffb")
+	if len(tokens) != 4 || tokens[1].Type != OtherChar || tokens[1].Val != "\xff" {
+		t.Errorf("got %v, want the invalid byte as an OtherChar unchanged", tokens)
 	}
 }
