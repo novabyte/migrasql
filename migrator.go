@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -43,16 +44,19 @@ const unlockTimeout = 30 * time.Second
 //
 // The history table is managed with SQL which PostgreSQL, MySQL, MariaDB and
 // SQLite all accept, so a Migrator works with any database/sql driver for
-// them. All work for one call happens on a single connection from DB. Exec
-// creates the history table if it does not exist; Status and Plan only read
-// it.
+// them. All work for one call happens on a single connection from DB. If the
+// call runs a notransaction migration, that connection is closed at the end
+// instead of being returned to the pool, unless ReuseConnection is set. Exec
+// and Mark create the history table if it does not exist; Status and Plan
+// only read it.
 type Migrator struct {
 	// DB is the database to migrate.
 	DB *sql.DB
 	// Source provides the migrations.
 	Source MigrationSource
-	// Lock, if set, is held for the whole of each Status, Plan and Exec
-	// call, so Migrators with the same Schema and Table wait for each other.
+	// Lock, if set, is held for the whole of each Status, Plan, Exec and
+	// Mark call, so Migrators with the same Schema and Table wait for each
+	// other.
 	// Use PostgresLock or MySQLLock, or a LockFunc of your own. If Lock is
 	// nil nothing is locked, so do not run two Migrators against the same
 	// database at the same time. SQLite has no lock which lasts longer than
@@ -76,6 +80,35 @@ type Migrator struct {
 	// has applied migrations which the source does not have. Otherwise they
 	// return an error. Down still fails if it needs to roll one back.
 	AllowMissing bool
+	// AllowNoDown, if true, lets Down roll back a migration which has no
+	// Down statements by only removing it from the history table. Otherwise
+	// Plan and Exec return an error for it, so a rollback cannot silently do
+	// nothing.
+	AllowNoDown bool
+	// RejectChanged, if true, makes Plan and Exec return an error when an
+	// applied migration's Up statements no longer match the checksum
+	// recorded when it was applied, which means it was edited afterwards.
+	// Otherwise Status reports it as Changed, and Exec reports
+	// EventChanged and carries on. Mark ignores RejectChanged, so it can
+	// still repair the history table, for example by removing a changed
+	// migration's record and recording it again with its new checksum.
+	RejectChanged bool
+	// ReuseConnection, if true, returns the connection to DB's pool after a
+	// call which ran a notransaction migration. By default the connection
+	// is closed instead, because statements which run outside a transaction
+	// can change session state, such as a SET in PostgreSQL or MySQL or a
+	// PRAGMA in SQLite, which would otherwise carry over to later queries.
+	// Set it for an in-memory SQLite database, which is deleted when its
+	// connection closes. A notransaction migration which fails always closes
+	// the connection.
+	ReuseConnection bool
+	// OnEvent, if set, is called as a call makes progress, for example to
+	// print it or to log it with LogEvents. Every call reports
+	// EventLockWaiting and EventLocked when Lock is set; Exec and Mark also
+	// report their migrations, and Exec reports each statement. It is
+	// called on the goroutine which made the call, and except for
+	// EventLockWaiting while the lock is held, so it should return quickly.
+	OnEvent func(Event)
 }
 
 // ExecOptions limits which migrations Plan and Exec choose.
@@ -123,8 +156,97 @@ type MigrationStatus struct {
 	// AppliedAt is when the migration was applied, or zero when it is
 	// pending.
 	AppliedAt time.Time
+	// Checksum is the checksum recorded when the migration was applied, or
+	// empty when it is pending or none was recorded.
+	Checksum string
+	// Changed is true when the migration is applied and its Up statements
+	// no longer match the recorded Checksum, which means the migration was
+	// edited after it was applied.
+	Changed bool
 	// Migration is the migration from the source, or nil when it is missing.
 	Migration *Migration
+}
+
+// EventKind is the kind of an Event.
+type EventKind int
+
+const (
+	// EventStarted is reported before a migration runs.
+	EventStarted EventKind = iota
+	// EventCompleted is reported after a migration and its change to the
+	// history table have completed.
+	EventCompleted
+	// EventFailed is reported when a migration fails. Err holds the error.
+	EventFailed
+	// EventChanged is reported before any migration runs, for each applied
+	// migration whose Up statements no longer match the checksum recorded
+	// when it was applied. It is a warning, the migrations still run.
+	EventChanged
+	// EventLockWaiting is reported before the lock is requested, so a
+	// caller can show that it may wait for another Migrator. It is only
+	// reported when Lock is set. Migration is nil.
+	EventLockWaiting
+	// EventLocked is reported when the lock is held. Duration is how long
+	// the wait took. Migration is nil.
+	EventLocked
+	// EventStatement is reported after each statement of a migration runs.
+	// Statement, StatementNumber, Statements and Line describe it, and
+	// Duration is how long it took. A statement which fails is reported
+	// only by the EventFailed of its migration.
+	EventStatement
+)
+
+// String returns the EventKind as readable text.
+func (k EventKind) String() string {
+	switch k {
+	case EventStarted:
+		return "started"
+	case EventCompleted:
+		return "completed"
+	case EventFailed:
+		return "failed"
+	case EventChanged:
+		return "changed"
+	case EventLockWaiting:
+		return "lock waiting"
+	case EventLocked:
+		return "locked"
+	case EventStatement:
+		return "statement"
+	default:
+		panic("unreachable")
+	}
+}
+
+// Event describes progress through a Migrator call, see Migrator.OnEvent.
+type Event struct {
+	// Kind is what happened.
+	Kind EventKind
+	// Direction is the direction of the Exec or Mark call. It is not set
+	// for EventLockWaiting and EventLocked.
+	Direction MigrationDirection
+	// Migration is the migration the event is about, or nil for
+	// EventLockWaiting and EventLocked.
+	Migration *Migration
+	// Marked is true when the event comes from Mark, so no statements run.
+	Marked bool
+	// Duration is how long the migration took for EventCompleted and
+	// EventFailed, how long the statement took for EventStatement, and how
+	// long the wait took for EventLocked.
+	Duration time.Duration
+	// Err is the error, for EventFailed.
+	Err error
+	// Statement is the SQL text of the statement, for EventStatement.
+	Statement string
+	// StatementNumber is the position of the statement in its migration,
+	// counting from 1, for EventStatement.
+	StatementNumber int
+	// Statements is how many statements the migration runs in this
+	// direction, for EventStatement.
+	Statements int
+	// Line is the line of the statement in its migration file, for
+	// EventStatement, or zero when it is not known.
+	Line int
 }
 
 // Status returns every migration in the source and the history table, sorted
@@ -146,14 +268,15 @@ func (s *session) statuses() []MigrationStatus {
 	for _, migration := range s.migrations {
 		known[migration.ID] = true
 		status := MigrationStatus{ID: migration.ID, State: Pending, Migration: migration}
-		if appliedAt, ok := s.applied[migration.ID]; ok {
-			status.State, status.AppliedAt = Applied, appliedAt
+		if record, ok := s.applied[migration.ID]; ok {
+			status.State, status.AppliedAt, status.Checksum = Applied, record.at, record.checksum
+			status.Changed = record.changed(migration)
 		}
 		statuses = append(statuses, status)
 	}
-	for id, appliedAt := range s.applied {
+	for id, record := range s.applied {
 		if !known[id] {
-			statuses = append(statuses, MigrationStatus{ID: id, State: Missing, AppliedAt: appliedAt})
+			statuses = append(statuses, MigrationStatus{ID: id, State: Missing, AppliedAt: record.at, Checksum: record.checksum})
 		}
 	}
 	slices.SortFunc(statuses, func(a, b MigrationStatus) int {
@@ -169,7 +292,7 @@ func (m *Migrator) Plan(ctx context.Context, direction MigrationDirection, opts 
 	var planned []*Migration
 	err := m.session(ctx, false, func(s *session) error {
 		var err error
-		planned, err = m.plan(s, direction, opts)
+		planned, err = m.plan(s, direction, opts, false)
 		return err
 	})
 	return planned, err
@@ -187,16 +310,39 @@ func (m *Migrator) Plan(ctx context.Context, direction MigrationDirection, opts 
 // a migration which fails part way through can leave earlier DDL statements
 // applied even when it runs in a transaction.
 func (m *Migrator) Exec(ctx context.Context, direction MigrationDirection, opts ExecOptions) ([]*Migration, error) {
+	return m.exec(ctx, direction, opts, false)
+}
+
+// Mark changes the history table as Exec would, without running any
+// migration statements: Up records the chosen migrations as applied and Down
+// removes their records. It chooses migrations like Exec and returns the ones
+// it changed. Use it to start using migrasql on a database whose schema
+// already exists, by marking the migrations which created it, or to repair
+// the history table.
+func (m *Migrator) Mark(ctx context.Context, direction MigrationDirection, opts ExecOptions) ([]*Migration, error) {
+	return m.exec(ctx, direction, opts, true)
+}
+
+func (m *Migrator) exec(ctx context.Context, direction MigrationDirection, opts ExecOptions, mark bool) ([]*Migration, error) {
 	var done []*Migration
 	err := m.session(ctx, true, func(s *session) error {
-		planned, err := m.plan(s, direction, opts)
+		planned, err := m.plan(s, direction, opts, mark)
 		if err != nil {
 			return err
 		}
+		for _, migration := range s.migrations {
+			if record, ok := s.applied[migration.ID]; ok && record.changed(migration) {
+				m.report(Event{Kind: EventChanged, Direction: direction, Migration: migration, Marked: mark})
+			}
+		}
 		for _, migration := range planned {
-			if err := m.run(ctx, s, migration, direction); err != nil {
+			m.report(Event{Kind: EventStarted, Direction: direction, Migration: migration, Marked: mark})
+			start := time.Now()
+			if err := m.run(ctx, s, migration, direction, mark); err != nil {
+				m.report(Event{Kind: EventFailed, Direction: direction, Migration: migration, Marked: mark, Duration: time.Since(start), Err: err})
 				return err
 			}
+			m.report(Event{Kind: EventCompleted, Direction: direction, Migration: migration, Marked: mark, Duration: time.Since(start)})
 			done = append(done, migration)
 		}
 		return nil
@@ -204,11 +350,31 @@ func (m *Migrator) Exec(ctx context.Context, direction MigrationDirection, opts 
 	return done, err
 }
 
+func (m *Migrator) report(event Event) {
+	if m.OnEvent != nil {
+		m.OnEvent(event)
+	}
+}
+
 type session struct {
-	conn       *sql.Conn
-	table      string
-	migrations []*Migration
-	applied    map[string]time.Time
+	conn          *sql.Conn
+	table         string
+	migrations    []*Migration
+	applied       map[string]appliedRecord
+	noTransaction bool
+}
+
+// appliedRecord is a row of the history table.
+type appliedRecord struct {
+	at       time.Time
+	checksum string
+}
+
+// changed reports whether the migration no longer matches the checksum
+// recorded when it was applied. A record without a checksum never counts as
+// changed.
+func (r appliedRecord) changed(migration *Migration) bool {
+	return r.checksum != "" && r.checksum != migration.Checksum()
 }
 
 // session reads and checks the source, then on a single connection takes the
@@ -249,13 +415,24 @@ func (m *Migrator) session(ctx context.Context, create bool, fn func(*session) e
 		return fmt.Errorf("migrasql: %w", err)
 	}
 	defer conn.Close()
+	s := &session{conn: conn, table: table, migrations: migrations, applied: make(map[string]appliedRecord)}
+	// Deferred before the unlock so it runs after it: the lock is released
+	// normally, then the connection is closed rather than pooled.
+	defer func() {
+		if s.noTransaction && !m.ReuseConnection {
+			discard(conn)
+		}
+	}()
 
 	if m.Lock != nil {
+		m.report(Event{Kind: EventLockWaiting})
+		waitStart := time.Now()
 		unlock, lockErr := m.Lock(ctx, conn, m.Schema, tableName)
 		if lockErr != nil {
 			discard(conn)
 			return fmt.Errorf("migrasql: lock: %w", lockErr)
 		}
+		m.report(Event{Kind: EventLocked, Duration: time.Since(waitStart)})
 		defer func() {
 			unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unlockTimeout)
 			defer cancel()
@@ -266,7 +443,6 @@ func (m *Migrator) session(ctx context.Context, create bool, fn func(*session) e
 		}()
 	}
 
-	applied := make(map[string]time.Time)
 	exists := true
 	if create {
 		if _, err := conn.ExecContext(ctx, createTableSQL(table)); err != nil {
@@ -276,11 +452,11 @@ func (m *Migrator) session(ctx context.Context, create bool, fn func(*session) e
 		return fmt.Errorf("migrasql: check history table: %w", err)
 	}
 	if exists {
-		if err := readApplied(ctx, conn, table, applied); err != nil {
+		if err := readApplied(ctx, conn, table, s.applied); err != nil {
 			return err
 		}
 	}
-	return fn(&session{conn: conn, table: table, migrations: migrations, applied: applied})
+	return fn(s)
 }
 
 // checkName reports a Table or Schema name which cannot be written into SQL
@@ -299,14 +475,17 @@ func checkName(field, name string) error {
 }
 
 func createTableSQL(table string) string {
-	return fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (id VARCHAR(%d) NOT NULL PRIMARY KEY, applied_at VARCHAR(32) NOT NULL)", table, maxIDLength)
+	return fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (id VARCHAR(%d) NOT NULL PRIMARY KEY, applied_at VARCHAR(32) NOT NULL, checksum VARCHAR(64))", table, maxIDLength)
 }
+
+// historyColumns are the columns of the history table which are read.
+const historyColumns = "id, applied_at, checksum"
 
 // tableExists reports whether the history table can be read, using a query
 // which returns no rows. Databases report a missing table in different ways,
 // so any error other than the end of ctx counts as a missing table.
 func tableExists(ctx context.Context, conn *sql.Conn, table string) (bool, error) {
-	rows, err := conn.QueryContext(ctx, "SELECT id, applied_at FROM "+table+" WHERE 1 = 0")
+	rows, err := conn.QueryContext(ctx, "SELECT "+historyColumns+" FROM "+table+" WHERE 1 = 0")
 	if err == nil {
 		for rows.Next() {
 		}
@@ -322,8 +501,8 @@ func tableExists(ctx context.Context, conn *sql.Conn, table string) (bool, error
 }
 
 // literal quotes text as a SQL string. It is only used for migration IDs,
-// which sortMigrations has checked, and applied_at values from
-// formatAppliedAt, so there are no quotes or backslashes to escape.
+// which sortMigrations has checked, applied_at values from formatAppliedAt
+// and hex checksums, so there are no quotes or backslashes to escape.
 func literal(text string) string {
 	return "'" + text + "'"
 }
@@ -334,8 +513,8 @@ func discard(conn *sql.Conn) {
 	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 }
 
-func readApplied(ctx context.Context, conn *sql.Conn, table string, applied map[string]time.Time) error {
-	rows, err := conn.QueryContext(ctx, "SELECT id, applied_at FROM "+table)
+func readApplied(ctx context.Context, conn *sql.Conn, table string, applied map[string]appliedRecord) error {
+	rows, err := conn.QueryContext(ctx, "SELECT "+historyColumns+" FROM "+table)
 	if err != nil {
 		return fmt.Errorf("migrasql: read history table: %w", err)
 	}
@@ -345,11 +524,12 @@ func readApplied(ctx context.Context, conn *sql.Conn, table string, applied map[
 		var (
 			id        string
 			appliedAt appliedTime
+			checksum  sql.NullString
 		)
-		if err := rows.Scan(&id, &appliedAt); err != nil {
+		if err := rows.Scan(&id, &appliedAt, &checksum); err != nil {
 			return fmt.Errorf("migrasql: read history table: %w", err)
 		}
-		applied[id] = appliedAt.Time
+		applied[id] = appliedRecord{at: appliedAt.Time, checksum: checksum.String}
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("migrasql: read history table: %w", err)
@@ -391,7 +571,10 @@ func (t *appliedTime) Scan(src any) error {
 	return nil
 }
 
-func (m *Migrator) plan(s *session, direction MigrationDirection, opts ExecOptions) ([]*Migration, error) {
+// plan chooses the migrations to run. Unless mark is true, rolling back a
+// migration without Down statements is an error unless AllowNoDown is set, and
+// a changed applied migration is an error if RejectChanged is set.
+func (m *Migrator) plan(s *session, direction MigrationDirection, opts ExecOptions, mark bool) ([]*Migration, error) {
 	if opts.Max < 0 {
 		return nil, fmt.Errorf("migrasql: Max is %d, want zero or more", opts.Max)
 	}
@@ -405,13 +588,27 @@ func (m *Migrator) plan(s *session, direction MigrationDirection, opts ExecOptio
 		appliedIDs = append(appliedIDs, id)
 	}
 	slices.SortFunc(appliedIDs, func(a, b string) int {
-		return cmp.Or(s.applied[a].Compare(s.applied[b]), strings.Compare(a, b))
+		return cmp.Or(s.applied[a].at.Compare(s.applied[b].at), strings.Compare(a, b))
 	})
 	if !m.AllowMissing {
 		for _, id := range slices.Sorted(slices.Values(appliedIDs)) {
 			if byID[id] == nil {
 				return nil, fmt.Errorf("migrasql: applied migration %q is not in the source, set AllowMissing to ignore it", id)
 			}
+		}
+	}
+	if m.RejectChanged && !mark {
+		var changed []string
+		for _, migration := range s.migrations {
+			if record, ok := s.applied[migration.ID]; ok && record.changed(migration) {
+				changed = append(changed, strconv.Quote(migration.ID))
+			}
+		}
+		switch {
+		case len(changed) == 1:
+			return nil, fmt.Errorf("migrasql: applied migration %s was changed after it was applied, its Up statements no longer match the recorded checksum; restore it, or unset RejectChanged to only warn", changed[0])
+		case len(changed) > 1:
+			return nil, fmt.Errorf("migrasql: applied migrations %s were changed after they were applied, their Up statements no longer match the recorded checksums; restore them, or unset RejectChanged to only warn", strings.Join(changed, ", "))
 		}
 	}
 
@@ -459,6 +656,9 @@ func (m *Migrator) plan(s *session, direction MigrationDirection, opts ExecOptio
 			if migration == nil {
 				return nil, fmt.Errorf("migrasql: applied migration %q is not in the source, so it cannot be rolled back", id)
 			}
+			if !mark && !m.AllowNoDown && len(migration.DownStatements) == 0 {
+				return nil, fmt.Errorf("migrasql: migration %q has no Down statements, set AllowNoDown to only remove it from the history table", id)
+			}
 			planned = append(planned, migration)
 		}
 	default:
@@ -471,19 +671,40 @@ type execer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
-func (m *Migrator) run(ctx context.Context, s *session, migration *Migration, direction MigrationDirection) error {
+// run applies or rolls back one migration with its change to the history
+// table. If mark is true only the history table changes.
+func (m *Migrator) run(ctx context.Context, s *session, migration *Migration, direction MigrationDirection, mark bool) error {
 	statements, noTransaction := migration.UpStatements, migration.NoTransactionUp
-	record := "INSERT INTO " + s.table + " (id, applied_at) VALUES (" + literal(migration.ID) + ", " + literal(formatAppliedAt(time.Now())) + ")"
+	record := "INSERT INTO " + s.table + " (" + historyColumns + ") VALUES (" + literal(migration.ID) + ", " + literal(formatAppliedAt(time.Now())) + ", " + literal(migration.Checksum()) + ")"
 	if direction == Down {
 		statements, noTransaction = migration.DownStatements, migration.NoTransactionDown
 		record = "DELETE FROM " + s.table + " WHERE id = " + literal(migration.ID)
 	}
+	if mark {
+		statements, noTransaction = nil, false
+	}
 
 	execAll := func(exec execer) error {
 		for i, statement := range statements {
+			line := migration.statementLine(direction, i)
+			start := time.Now()
 			if _, err := exec.ExecContext(ctx, statement); err != nil {
-				return fmt.Errorf("migrasql: %s %s: statement %d of %d: %w", direction, migration.ID, i+1, len(statements), err)
+				location := fmt.Sprintf("statement %d of %d", i+1, len(statements))
+				if line > 0 {
+					location += fmt.Sprintf(" on line %d", line)
+				}
+				return fmt.Errorf("migrasql: %s %s: %s: %w", direction, migration.ID, location, err)
 			}
+			m.report(Event{
+				Kind:            EventStatement,
+				Direction:       direction,
+				Migration:       migration,
+				Duration:        time.Since(start),
+				Statement:       statement,
+				StatementNumber: i + 1,
+				Statements:      len(statements),
+				Line:            line,
+			})
 		}
 		if _, err := exec.ExecContext(ctx, record); err != nil {
 			return fmt.Errorf("migrasql: %s %s: update history table: %w", direction, migration.ID, err)
@@ -492,7 +713,12 @@ func (m *Migrator) run(ctx context.Context, s *session, migration *Migration, di
 	}
 
 	if noTransaction {
+		s.noTransaction = true
 		if err := execAll(s.conn); err != nil {
+			// The statements may have left session state behind, such as
+			// an open transaction of their own or a changed setting,
+			// close the connection rather than return it to the pool.
+			discard(s.conn)
 			return fmt.Errorf("%w (ran without a transaction, so earlier statements were not rolled back)", err)
 		}
 		return nil

@@ -36,6 +36,11 @@ var (
 // PostgresLock is a LockFunc for PostgreSQL and compatible databases. It takes
 // a session-level advisory lock keyed by the schema and table, which covers
 // one database.
+//
+// A session-level lock needs one server session for the whole call, so do
+// not connect through a pooler in transaction mode, such as PgBouncer with
+// pool_mode=transaction. CockroachDB accepts the advisory lock functions but
+// does not lock, so PostgresLock gives no protection there.
 func PostgresLock(ctx context.Context, conn *sql.Conn, schema, table string) (func(context.Context) error, error) {
 	id := lockID(schema + "." + table)
 	if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock($1)", id); err != nil {
