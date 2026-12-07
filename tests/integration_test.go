@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -375,6 +376,214 @@ func TestIntegrationFailureRollsBack(t *testing.T) {
 		_, err = db.Exec("SELECT id FROM bad_t")
 		if e.transactionalDDL && err == nil {
 			t.Error("bad_t exists, want the failed migration rolled back")
+		}
+	})
+}
+
+// TestIntegrationDownWithPendingHole reproduces a pending migration between
+// applied ones, as after merging a branch, and checks that Down never applies
+// it or records it.
+func TestIntegrationDownWithPendingHole(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, e engine) {
+		ctx := t.Context()
+		db, _ := e.open(t)
+		a := &migrasql.Migration{ID: "001_a", UpStatements: []string{"CREATE TABLE hole_a (id INTEGER PRIMARY KEY)"}, DownStatements: []string{"DROP TABLE hole_a"}}
+		b := &migrasql.Migration{ID: "002_b", UpStatements: []string{"CREATE TABLE hole_b (id INTEGER PRIMARY KEY)"}, DownStatements: []string{"DROP TABLE hole_b"}}
+		c := &migrasql.Migration{ID: "003_c", UpStatements: []string{"CREATE TABLE hole_c (id INTEGER PRIMARY KEY)"}, DownStatements: []string{"DROP TABLE hole_c"}}
+
+		before := &migrasql.Migrator{DB: db, Lock: e.lock, Source: &migrasql.MemoryMigrationSource{Migrations: []*migrasql.Migration{a, c}}}
+		if done, err := before.Exec(ctx, migrasql.Up, migrasql.ExecOptions{}); err != nil || len(done) != 2 {
+			t.Fatalf("Exec(Up) without 002_b = %q, %v, want 001_a and 003_c", ids(done), err)
+		}
+
+		m := &migrasql.Migrator{DB: db, Lock: e.lock, Source: &migrasql.MemoryMigrationSource{Migrations: []*migrasql.Migration{a, b, c}}}
+		if got := states(t, m); got["001_a"] != migrasql.Applied || got["002_b"] != migrasql.Pending || got["003_c"] != migrasql.Applied {
+			t.Fatalf("Status() = %v, want 002_b pending between applied migrations", got)
+		}
+
+		done, err := m.Exec(ctx, migrasql.Down, migrasql.ExecOptions{Max: 1})
+		if err != nil {
+			t.Fatalf("Exec(Down, Max 1) error = %v", err)
+		}
+		if got, want := ids(done), []string{"003_c"}; !slices.Equal(got, want) {
+			t.Errorf("Exec(Down, Max 1) = %q, want %q", got, want)
+		}
+		if got := states(t, m); got["001_a"] != migrasql.Applied || got["002_b"] != migrasql.Pending || got["003_c"] != migrasql.Pending {
+			t.Errorf("Status() after Exec(Down, Max 1) = %v, want only 001_a applied", got)
+		}
+		if _, err := db.Exec("SELECT id FROM hole_b"); err == nil {
+			t.Error("hole_b exists, Down applied the pending migration")
+		}
+
+		done, err = m.Exec(ctx, migrasql.Down, migrasql.ExecOptions{})
+		if err != nil {
+			t.Fatalf("Exec(Down) error = %v", err)
+		}
+		if got, want := ids(done), []string{"001_a"}; !slices.Equal(got, want) {
+			t.Errorf("Exec(Down) = %q, want %q", got, want)
+		}
+		if got := states(t, m); countState(got, migrasql.Pending) != 3 {
+			t.Errorf("Status() after Exec(Down) = %v, want everything pending", got)
+		}
+		if _, err := db.Exec("SELECT id FROM hole_b"); err == nil {
+			t.Error("hole_b exists, Down applied the pending migration")
+		}
+	})
+}
+
+func TestIntegrationChecksum(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, e engine) {
+		ctx := t.Context()
+		db, _ := e.open(t)
+		migration := &migrasql.Migration{ID: "001_a", UpStatements: []string{"CREATE TABLE a_t (id INTEGER PRIMARY KEY)"}}
+		m := &migrasql.Migrator{DB: db, Lock: e.lock, Source: &migrasql.MemoryMigrationSource{Migrations: []*migrasql.Migration{migration}}}
+		if _, err := m.Exec(ctx, migrasql.Up, migrasql.ExecOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		migration.UpStatements = []string{"CREATE TABLE a_t (id BIGINT PRIMARY KEY)"}
+		statuses, err := m.Status(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(statuses) != 1 || !statuses[0].Changed || len(statuses[0].Checksum) != 64 {
+			t.Errorf("Status() = %+v, want 001_a changed", statuses)
+		}
+		var changed []string
+		m.OnEvent = func(event migrasql.Event) {
+			if event.Kind == migrasql.EventChanged {
+				changed = append(changed, event.Migration.ID)
+			}
+		}
+		if _, err := m.Exec(ctx, migrasql.Up, migrasql.ExecOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(changed, []string{"001_a"}) {
+			t.Errorf("EventChanged for %q, want 001_a", changed)
+		}
+
+		m.RejectChanged = true
+		if _, err := m.Exec(ctx, migrasql.Up, migrasql.ExecOptions{}); err == nil || !strings.Contains(err.Error(), `applied migration "001_a" was changed`) {
+			t.Fatalf("Exec() with RejectChanged error = %v, want 001_a changed", err)
+		}
+		if _, err := m.Mark(ctx, migrasql.Down, migrasql.ExecOptions{}); err != nil {
+			t.Fatalf("Mark(Down) with RejectChanged error = %v", err)
+		}
+		if _, err := m.Mark(ctx, migrasql.Up, migrasql.ExecOptions{}); err != nil {
+			t.Fatalf("Mark(Up) with RejectChanged error = %v", err)
+		}
+		if statuses, err := m.Status(ctx); err != nil || len(statuses) != 1 || statuses[0].Changed {
+			t.Errorf("Status() after marking again = %+v, %v, want 001_a not changed", statuses, err)
+		}
+		if _, err := m.Exec(ctx, migrasql.Up, migrasql.ExecOptions{}); err != nil {
+			t.Errorf("Exec() with RejectChanged after marking again error = %v", err)
+		}
+	})
+}
+
+func TestIntegrationConcurrentMigrators(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, e engine) {
+		if e.lock == nil {
+			t.Skip("no lock for this database")
+		}
+		ctx := t.Context()
+		db, _ := e.open(t)
+		var migrations []*migrasql.Migration
+		for _, id := range []string{"001_a", "002_b", "003_c"} {
+			migrations = append(migrations, &migrasql.Migration{
+				ID:           id,
+				UpStatements: []string{e.sleep, "CREATE TABLE t_" + id + " (id INTEGER PRIMARY KEY)"},
+			})
+		}
+
+		var (
+			wg    sync.WaitGroup
+			mu    sync.Mutex
+			total []string
+		)
+		for range 3 {
+			wg.Go(func() {
+				m := &migrasql.Migrator{DB: db, Lock: e.lock, Source: &migrasql.MemoryMigrationSource{Migrations: migrations}}
+				done, err := m.Exec(ctx, migrasql.Up, migrasql.ExecOptions{})
+				if err != nil {
+					t.Errorf("Exec() error = %v", err)
+				}
+				mu.Lock()
+				total = append(total, ids(done)...)
+				mu.Unlock()
+			})
+		}
+		wg.Wait()
+		slices.Sort(total)
+		if want := []string{"001_a", "002_b", "003_c"}; !slices.Equal(total, want) {
+			t.Errorf("migrations applied = %q, want each once: %q", total, want)
+		}
+	})
+}
+
+func TestIntegrationSchemaAndTable(t *testing.T) {
+	raw := os.Getenv(postgresURLEnv)
+	if raw == "" {
+		t.Skipf("%s is not set", postgresURLEnv)
+	}
+	e := postgresEngine(raw)
+	db, _ := e.open(t)
+	schema := queryString(t, db, "SELECT current_schema()")
+	m := &migrasql.Migrator{DB: db, Lock: e.lock, Schema: schema, Table: "schema_history", Source: &migrasql.MemoryMigrationSource{Migrations: []*migrasql.Migration{
+		{ID: "001_a", UpStatements: []string{"SET search_path TO public", "SELECT 1"}},
+	}}}
+	if _, err := m.Exec(t.Context(), migrasql.Up, migrasql.ExecOptions{}); err != nil {
+		t.Fatalf("Exec() error = %v", err)
+	}
+	if got := queryString(t, db, "SELECT id FROM "+schema+".schema_history"); got != "001_a" {
+		t.Errorf("history id = %q, want 001_a", got)
+	}
+}
+
+func TestIntegrationPostgresNotransaction(t *testing.T) {
+	raw := os.Getenv(postgresURLEnv)
+	if raw == "" {
+		t.Skipf("%s is not set", postgresURLEnv)
+	}
+	e := postgresEngine(raw)
+	db, _ := e.open(t)
+	m := &migrasql.Migrator{DB: db, Lock: e.lock, Source: &migrasql.MemoryMigrationSource{Migrations: []*migrasql.Migration{
+		{ID: "001_t", UpStatements: []string{"CREATE TABLE t (id int)"}},
+		{ID: "002_i", UpStatements: []string{"CREATE INDEX CONCURRENTLY t_idx ON t (id)"}},
+	}}}
+	_, err := m.Exec(t.Context(), migrasql.Up, migrasql.ExecOptions{})
+	if err == nil || !strings.Contains(err.Error(), "cannot run inside a transaction block") {
+		t.Fatalf("Exec() error = %v, want CREATE INDEX CONCURRENTLY refused in a transaction", err)
+	}
+}
+
+// TestIntegrationNotransactionSessionState checks that a session setting
+// changed by a notransaction migration does not reach the pool, and that it
+// does with ReuseConnection. The pool holds one connection, so a query after
+// Exec reuses the migration's connection if it was returned to the pool.
+func TestIntegrationNotransactionSessionState(t *testing.T) {
+	settings := map[string]struct{ set, get, changed string }{
+		"sqlite":   {set: "PRAGMA cache_size = 1234", get: "PRAGMA cache_size", changed: "1234"},
+		"postgres": {set: "SET statement_timeout = 1234", get: "SHOW statement_timeout", changed: "1234ms"},
+		"mysql":    {set: "SET SESSION wait_timeout = 1234", get: "SELECT @@SESSION.wait_timeout", changed: "1234"},
+	}
+	forEachEngine(t, func(t *testing.T, e engine) {
+		setting, ok := settings[e.name]
+		if !ok {
+			t.Fatalf("no session setting for %s", e.name)
+		}
+		for _, reuse := range []bool{false, true} {
+			db, _ := e.open(t)
+			db.SetMaxOpenConns(1)
+			m := &migrasql.Migrator{DB: db, Lock: e.lock, ReuseConnection: reuse, Source: &migrasql.MemoryMigrationSource{Migrations: []*migrasql.Migration{
+				{ID: "001_set", UpStatements: []string{setting.set}, NoTransactionUp: true},
+			}}}
+			if _, err := m.Exec(t.Context(), migrasql.Up, migrasql.ExecOptions{}); err != nil {
+				t.Fatalf("Exec() with ReuseConnection %v error = %v", reuse, err)
+			}
+			if got := queryString(t, db, setting.get); (got == setting.changed) != reuse {
+				t.Errorf("with ReuseConnection %v, %s = %q after Exec, want it changed = %v", reuse, setting.get, got, reuse)
+			}
 		}
 	})
 }
