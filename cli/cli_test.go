@@ -205,10 +205,12 @@ func TestUsage(t *testing.T) {
 	}{
 		{name: "no command", wantCode: ExitUsage, wantStderr: "Usage: migrasql [flags] <command>"},
 		{name: "unknown command", args: []string{"sideways"}, wantCode: ExitUsage, wantStderr: `unknown command "sideways"`},
+		{name: "help", args: []string{"help"}, wantCode: ExitOK, wantStdout: "Show applied, pending and missing migrations"},
 		{name: "help command", args: []string{"help", "down"}, wantCode: ExitOK, wantStdout: "roll back every applied migration"},
 		{name: "help unknown command", args: []string{"help", "sideways"}, wantCode: ExitUsage, wantStderr: `unknown command "sideways"`},
 		{name: "-h", args: []string{"-h"}, wantCode: ExitOK, wantStderr: "Commands:"},
 		{name: "unknown flag", args: []string{"up", "-x"}, wantCode: ExitUsage, wantStderr: "flag provided but not defined: -x"},
+		{name: "extra argument", args: []string{"status", "now"}, wantCode: ExitUsage, wantStderr: `unexpected argument "now"`},
 		{name: "negative n", args: []string{"up", "-n", "-1"}, wantCode: ExitUsage, wantStderr: "-n is -1"},
 		{name: "all with n", args: []string{"down", "-all", "-n", "2"}, wantCode: ExitUsage, wantStderr: "-all cannot be combined"},
 		{name: "invalid lock", args: []string{"-url", "postgres://h/db", "up", "-lock", "table"}, wantCode: ExitUsage, wantStderr: `-lock is "table"`},

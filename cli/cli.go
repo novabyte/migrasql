@@ -17,6 +17,7 @@ package cli
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -127,6 +129,9 @@ func commands() []command {
 	return []command{
 		{name: "up", summary: "Apply pending migrations", setup: (*runner).upCommand},
 		{name: "down", summary: "Roll back the last applied migration, or more with -n, -to or -all", setup: (*runner).downCommand},
+		{name: "redo", summary: "Roll back the last applied migration and apply it again", setup: (*runner).redoCommand},
+		{name: "reset", summary: "Roll back every applied migration, then apply every migration", setup: (*runner).resetCommand},
+		{name: "status", summary: "Show applied, pending and missing migrations", setup: (*runner).statusCommand},
 		{name: "mark", summary: "Record pending migrations as applied without running them", setup: (*runner).markCommand},
 		{name: "unmark", summary: "Remove applied migrations from the history without rolling them back", setup: (*runner).unmarkCommand},
 	}
@@ -550,6 +555,157 @@ func (r *runner) markCommand(fs *flag.FlagSet) func(context.Context, []string) e
 
 func (r *runner) unmarkCommand(fs *flag.FlagSet) func(context.Context, []string) error {
 	return r.execCommand(fs, migrasql.Down, true)
+}
+
+func (r *runner) redoCommand(*flag.FlagSet) func(context.Context, []string) error {
+	return func(ctx context.Context, args []string) error {
+		if err := noArgs(args); err != nil {
+			return err
+		}
+		m, closeDB, err := r.migrator(ctx)
+		if err != nil {
+			return err
+		}
+		defer closeDB()
+
+		down, err := m.Plan(ctx, migrasql.Down, migrasql.ExecOptions{Max: 1})
+		if err != nil {
+			return err
+		}
+		if len(down) == 0 {
+			fmt.Fprintln(r.stdout, "no applied migrations to redo")
+			return nil
+		}
+		id := down[0].ID
+		up := migrasql.ExecOptions{Target: id, Max: 1}
+		done, err := m.Exec(ctx, migrasql.Down, migrasql.ExecOptions{Max: 1})
+		if err != nil {
+			return err
+		}
+		if len(done) != 1 || done[0].ID != id {
+			return fmt.Errorf("rolled back %q, expected %q, another migrator may be running", ids(done), id)
+		}
+		planned, err := m.Plan(ctx, migrasql.Up, up)
+		if err != nil {
+			return err
+		}
+		if len(planned) != 1 || planned[0].ID != id {
+			return fmt.Errorf("%s was rolled back but applying it again would apply %q first, run up to apply pending migrations", id, ids(planned))
+		}
+		_, err = m.Exec(ctx, migrasql.Up, up)
+		return err
+	}
+}
+
+func (r *runner) resetCommand(*flag.FlagSet) func(context.Context, []string) error {
+	return func(ctx context.Context, args []string) error {
+		if err := noArgs(args); err != nil {
+			return err
+		}
+		m, closeDB, err := r.migrator(ctx)
+		if err != nil {
+			return err
+		}
+		defer closeDB()
+
+		down, err := m.Exec(ctx, migrasql.Down, migrasql.ExecOptions{})
+		if err != nil {
+			return err
+		}
+		up, err := m.Exec(ctx, migrasql.Up, migrasql.ExecOptions{})
+		if err != nil {
+			return err
+		}
+		if len(down) == 0 && len(up) == 0 {
+			fmt.Fprintln(r.stdout, "no migrations to reset")
+		}
+		return nil
+	}
+}
+
+func ids(migrations []*migrasql.Migration) []string {
+	out := make([]string, 0, len(migrations))
+	for _, migration := range migrations {
+		out = append(out, migration.ID)
+	}
+	return out
+}
+
+type statusJSON struct {
+	ID        string    `json:"id"`
+	State     string    `json:"state"`
+	AppliedAt time.Time `json:"applied_at,omitzero"`
+	Checksum  string    `json:"checksum,omitempty"`
+	Changed   bool      `json:"changed"`
+}
+
+func (r *runner) statusCommand(fs *flag.FlagSet) func(context.Context, []string) error {
+	asJSON := fs.Bool("json", false, "print the status as JSON")
+	return func(ctx context.Context, args []string) error {
+		if err := noArgs(args); err != nil {
+			return err
+		}
+		m, closeDB, err := r.migrator(ctx)
+		if err != nil {
+			return err
+		}
+		defer closeDB()
+
+		statuses, err := m.Status(ctx)
+		if err != nil {
+			return err
+		}
+		if err := r.printStatus(statuses, *asJSON); err != nil {
+			return err
+		}
+		if r.cfg.rejectChanged {
+			var changed []string
+			for _, s := range statuses {
+				if s.Changed {
+					changed = append(changed, s.ID)
+				}
+			}
+			if len(changed) > 0 {
+				return fmt.Errorf("applied migrations were changed after they were applied: %s", strings.Join(changed, ", "))
+			}
+		}
+		return nil
+	}
+}
+
+func (r *runner) printStatus(statuses []migrasql.MigrationStatus, asJSON bool) error {
+	if asJSON {
+		out := make([]statusJSON, 0, len(statuses))
+		for _, s := range statuses {
+			out = append(out, statusJSON{ID: s.ID, State: s.State.String(), AppliedAt: s.AppliedAt.UTC(), Checksum: s.Checksum, Changed: s.Changed})
+		}
+		enc := json.NewEncoder(r.stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(out)
+	}
+
+	if len(statuses) == 0 {
+		fmt.Fprintln(r.stdout, "no migrations")
+		return nil
+	}
+	tw := tabwriter.NewWriter(r.stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tSTATE\tAPPLIED AT")
+	counts := map[migrasql.MigrationState]int{}
+	for _, s := range statuses {
+		counts[s.State]++
+		state := s.State.String()
+		if s.Changed {
+			state += " (changed)"
+		}
+		applied := "-"
+		if !s.AppliedAt.IsZero() {
+			applied = s.AppliedAt.UTC().Format("2006-01-02 15:04:05 MST")
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", s.ID, state, applied)
+	}
+	tw.Flush()
+	fmt.Fprintf(r.stdout, "\n%d applied, %d pending, %d missing\n", counts[migrasql.Applied], counts[migrasql.Pending], counts[migrasql.Missing])
+	return nil
 }
 
 func abbreviate(statement string) string {
