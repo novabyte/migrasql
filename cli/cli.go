@@ -25,6 +25,9 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"regexp"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -46,6 +49,9 @@ const (
 // defaultURLEnv is the environment variable which holds the database URL.
 const defaultURLEnv = "DATABASE_URL"
 
+// libraryPath is the module path of the migrasql library.
+const libraryPath = "github.com/novabyte/migrasql"
+
 // Options configures Run and Main. The zero value reads migrations from the
 // directory named by -dir and opens the database with sql.Open.
 type Options struct {
@@ -60,12 +66,18 @@ type Options struct {
 	Open func(ctx context.Context, driver, dsn string) (*sql.DB, error)
 	// Name is the program name shown in help. Empty means "migrasql".
 	Name string
+	// Version is printed by the version command. Empty means the version
+	// of the migrasql module from the program's build information.
+	Version string
 	// Stdout receives command output. Nil means os.Stdout.
 	Stdout io.Writer
 	// Stderr receives errors, warnings and help. Nil means os.Stderr.
 	Stderr io.Writer
 	// Getenv reads environment variables. Nil means os.Getenv.
 	Getenv func(string) string
+
+	// now returns the current time, for tests. Nil means time.Now.
+	now func() time.Time
 }
 
 // Main runs the command line tool with the program's arguments and exits
@@ -102,6 +114,7 @@ type runner struct {
 	stdout io.Writer
 	stderr io.Writer
 	getenv func(string) string
+	now    func() time.Time
 }
 
 type command struct {
@@ -134,6 +147,9 @@ func commands() []command {
 		{name: "status", summary: "Show applied, pending and missing migrations", setup: (*runner).statusCommand},
 		{name: "mark", summary: "Record pending migrations as applied without running them", setup: (*runner).markCommand},
 		{name: "unmark", summary: "Remove applied migrations from the history without rolling them back", setup: (*runner).unmarkCommand},
+		{name: "new", args: "NAME", summary: "Create a new migration file in -dir", setup: (*runner).newCommand},
+		{name: "validate", summary: "Check the migrations parse and follow the rules, without a database", setup: (*runner).validateCommand},
+		{name: "version", summary: "Print the version", setup: (*runner).versionCommand},
 	}
 }
 
@@ -147,6 +163,7 @@ func Run(ctx context.Context, args []string, opts Options) int {
 		stdout: opts.Stdout,
 		stderr: opts.Stderr,
 		getenv: opts.Getenv,
+		now:    opts.now,
 	}
 	if r.name == "" {
 		r.name = "migrasql"
@@ -159,6 +176,9 @@ func Run(ctx context.Context, args []string, opts Options) int {
 	}
 	if r.getenv == nil {
 		r.getenv = os.Getenv
+	}
+	if r.now == nil {
+		r.now = time.Now
 	}
 
 	global := flag.NewFlagSet(r.name, flag.ContinueOnError)
@@ -708,10 +728,155 @@ func (r *runner) printStatus(statuses []migrasql.MigrationStatus, asJSON bool) e
 	return nil
 }
 
+// migrationTemplate is the content of a file made by the new command.
+const migrationTemplate = `-- +migrate Up
+
+
+-- +migrate Down
+
+`
+
+var nameSeparators = regexp.MustCompile(`[^a-z0-9]+`)
+
+func (r *runner) newCommand(*flag.FlagSet) func(context.Context, []string) error {
+	return func(_ context.Context, args []string) error {
+		if len(args) != 1 {
+			return usagef("want one NAME argument")
+		}
+		name := strings.Trim(nameSeparators.ReplaceAllString(strings.ToLower(args[0]), "_"), "_")
+		if name == "" {
+			return usagef("name %q has no letters or digits", args[0])
+		}
+		file := r.now().UTC().Format("20060102150405") + "_" + name + ".sql"
+		if err := os.MkdirAll(r.cfg.dir, 0o755); err != nil {
+			return err
+		}
+		path := filepath.Join(r.cfg.dir, file)
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err != nil {
+			return err
+		}
+		if _, err := f.WriteString(migrationTemplate); err != nil {
+			f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		fmt.Fprintf(r.stdout, "created %s\n", path)
+		return nil
+	}
+}
+
+// noTransactionStatements match statements which PostgreSQL refuses to run
+// inside a transaction block. Statements are compacted, so words are separated
+// by single spaces.
+var noTransactionStatements = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)^CREATE (UNIQUE )?INDEX CONCURRENTLY\b`),
+	regexp.MustCompile(`(?i)^DROP INDEX CONCURRENTLY\b`),
+	regexp.MustCompile(`(?i)^REINDEX\b.*\bCONCURRENTLY\b`),
+	regexp.MustCompile(`(?i)^(CREATE|DROP) DATABASE\b`),
+	regexp.MustCompile(`(?i)^(CREATE|DROP) TABLESPACE\b`),
+	regexp.MustCompile(`(?i)^(CREATE|DROP) SUBSCRIPTION\b`),
+	regexp.MustCompile(`(?i)^ALTER SYSTEM\b`),
+	regexp.MustCompile(`(?i)^VACUUM\b`),
+}
+
+func (r *runner) validateCommand(*flag.FlagSet) func(context.Context, []string) error {
+	return func(_ context.Context, args []string) error {
+		if err := noArgs(args); err != nil {
+			return err
+		}
+		migrations, err := r.source().GetMigrations()
+		if err != nil {
+			return err
+		}
+		scheme, _, _ := strings.Cut(r.databaseURL(), ":")
+		e := engineOfScheme(scheme)
+		if e == engineUnknown {
+			e = engineOfDriver(r.cfg.driver)
+		}
+		checkPostgres := e == engineUnknown || e == enginePostgres
+		warnings := 0
+		if checkPostgres {
+			for _, migration := range migrations {
+				warnings += r.warnTransactional(migration, migrasql.Up, migration.UpStatements, migration.NoTransactionUp)
+				warnings += r.warnTransactional(migration, migrasql.Down, migration.DownStatements, migration.NoTransactionDown)
+			}
+		}
+		fmt.Fprintf(r.stdout, "%d migrations are valid", len(migrations))
+		if warnings > 0 {
+			fmt.Fprintf(r.stdout, ", with %d warnings", warnings)
+		}
+		fmt.Fprintln(r.stdout)
+		return nil
+	}
+}
+
+func (r *runner) warnTransactional(migration *migrasql.Migration, direction migrasql.MigrationDirection, statements []string, noTransaction bool) int {
+	if noTransaction {
+		return 0
+	}
+	warnings := 0
+	for i, statement := range statements {
+		for _, pattern := range noTransactionStatements {
+			if pattern.MatchString(statement) {
+				fmt.Fprintf(r.stderr, "warning: %s %s statement %d cannot run in a transaction on PostgreSQL, add notransaction to its +migrate %s directive: %s\n",
+					migration.ID, direction, i+1, directiveName(direction), abbreviate(statement))
+				warnings++
+				break
+			}
+		}
+	}
+	return warnings
+}
+
+func directiveName(direction migrasql.MigrationDirection) string {
+	if direction == migrasql.Down {
+		return "Down"
+	}
+	return "Up"
+}
+
 func abbreviate(statement string) string {
 	const limit = 60
 	if len(statement) <= limit {
 		return statement
 	}
 	return statement[:limit] + "..."
+}
+
+func (r *runner) versionCommand(*flag.FlagSet) func(context.Context, []string) error {
+	return func(_ context.Context, args []string) error {
+		if err := noArgs(args); err != nil {
+			return err
+		}
+		fmt.Fprintf(r.stdout, "%s %s\n", r.name, r.version())
+		return nil
+	}
+}
+
+func (r *runner) version() string {
+	if r.opts.Version != "" {
+		return r.opts.Version
+	}
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "(unknown)"
+	}
+	if info.Main.Path == libraryPath {
+		return info.Main.Version
+	}
+	for _, dep := range info.Deps {
+		if dep.Path == libraryPath {
+			if dep.Replace != nil {
+				if dep.Replace.Version == "" {
+					return "(devel)"
+				}
+				return dep.Replace.Version
+			}
+			return dep.Version
+		}
+	}
+	return info.Main.Version
 }
