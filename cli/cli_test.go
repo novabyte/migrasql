@@ -1,0 +1,181 @@
+// Copyright 2026 Christopher Molozian, and contributors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package cli
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestResolveDatabase(t *testing.T) {
+	cases := []struct {
+		name       string
+		url        string
+		driver     string
+		registered []string
+		want       database
+		wantErr    string
+	}{
+		{
+			name:       "postgres prefers pgx",
+			url:        "postgres://u:p@localhost:5432/app?sslmode=disable",
+			registered: []string{"postgres", "pgx"},
+			want:       database{engine: enginePostgres, driver: "pgx", dsn: "postgres://u:p@localhost:5432/app?sslmode=disable"},
+		}, {
+			name:       "postgresql scheme with lib/pq",
+			url:        "postgresql://localhost/app",
+			registered: []string{"postgres"},
+			want:       database{engine: enginePostgres, driver: "postgres", dsn: "postgresql://localhost/app"},
+		}, {
+			name:       "mysql url converted",
+			url:        "mysql://root:secret@db:3306/app?parseTime=true",
+			registered: []string{"mysql"},
+			want:       database{engine: engineMySQL, driver: "mysql", dsn: "root:secret@tcp(db:3306)/app?parseTime=true"},
+		}, {
+			name:       "sqlite path",
+			url:        "sqlite:app.db",
+			registered: []string{"sqlite"},
+			want:       database{engine: engineSQLite, driver: "sqlite", dsn: "app.db"},
+		}, {
+			name:       "sqlite absolute path",
+			url:        "sqlite:///var/lib/app.db",
+			registered: []string{"sqlite3"},
+			want:       database{engine: engineSQLite, driver: "sqlite3", dsn: "/var/lib/app.db"},
+		}, {
+			name:       "sqlite file uri kept",
+			url:        "file:app.db?mode=memory",
+			registered: []string{"sqlite"},
+			want:       database{engine: engineSQLite, driver: "sqlite", dsn: "file:app.db?mode=memory"},
+		}, {
+			name:   "explicit driver passes the url unchanged",
+			url:    "host=localhost dbname=app",
+			driver: "pgx",
+			want:   database{engine: enginePostgres, driver: "pgx", dsn: "host=localhost dbname=app"},
+		}, {
+			name:   "explicit driver with a known scheme",
+			url:    "mysql://root@db/app",
+			driver: "custom",
+			want:   database{engine: engineMySQL, driver: "custom", dsn: "mysql://root@db/app"},
+		}, {
+			name:    "no url",
+			wantErr: "no database URL",
+		}, {
+			name:    "unknown scheme",
+			url:     "oracle://db/app",
+			wantErr: `URL scheme "oracle"`,
+		}, {
+			name:       "driver not registered",
+			url:        "postgres://localhost/app",
+			registered: []string{"mysql"},
+			wantErr:    "no postgres driver is registered",
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := resolveDatabase(tt.url, tt.driver, tt.registered, true)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("resolveDatabase() = %+v, %v, want error containing %q", got, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveDatabase() error = %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("resolveDatabase() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestResolveDatabaseUnregistered(t *testing.T) {
+	got, err := resolveDatabase("postgres://localhost/app", "", nil, false)
+	if err != nil {
+		t.Fatalf("resolveDatabase() error = %v", err)
+	}
+	if got.driver != "pgx" {
+		t.Errorf("resolveDatabase() driver = %q, want the first candidate", got.driver)
+	}
+}
+
+func TestMySQLDSN(t *testing.T) {
+	cases := []struct {
+		name, url, want string
+	}{
+		{name: "full", url: "mysql://u:p@h:3306/db?tls=true", want: "u:p@tcp(h:3306)/db?tls=true"},
+		{name: "no password", url: "mysql://u@h/db", want: "u@tcp(h)/db"},
+		{name: "escaped password", url: "mysql://u:p%40ss@h/db", want: "u:p@ss@tcp(h)/db"},
+		{name: "no host", url: "mysql:///db", want: "/db"},
+		{name: "no user", url: "mysql://h/db", want: "tcp(h)/db"},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := mysqlDSN(tt.url)
+			if err != nil {
+				t.Fatalf("mysqlDSN() error = %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("mysqlDSN() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLockFor(t *testing.T) {
+	cases := []struct {
+		name    string
+		mode    string
+		engine  engine
+		wantNil bool
+		wantErr bool
+	}{
+		{name: "auto postgres", mode: "auto", engine: enginePostgres},
+		{name: "auto mysql", mode: "auto", engine: engineMySQL},
+		{name: "auto sqlite", mode: "auto", engine: engineSQLite, wantNil: true},
+		{name: "auto unknown", mode: "auto", engine: engineUnknown, wantNil: true},
+		{name: "postgres", mode: "postgres", engine: engineUnknown},
+		{name: "mysql", mode: "mysql", engine: engineUnknown},
+		{name: "none", mode: "none", engine: enginePostgres, wantNil: true},
+		{name: "invalid", mode: "table", engine: enginePostgres, wantErr: true},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := lockFor(tt.mode, tt.engine)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("lockFor() error = nil, want error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("lockFor() error = %v", err)
+			}
+			if (got == nil) != tt.wantNil {
+				t.Errorf("lockFor() nil = %t, want %t", got == nil, tt.wantNil)
+			}
+		})
+	}
+}
+
+func TestRedactURL(t *testing.T) {
+	if got := redactURL("postgres://u:secret@h/db"); strings.Contains(got, "secret") {
+		t.Errorf("redactURL() = %q, want the password hidden", got)
+	}
+	if got, want := redactURL("sqlite:app.db"), "sqlite:app.db"; got != want {
+		t.Errorf("redactURL() = %q, want %q", got, want)
+	}
+}
