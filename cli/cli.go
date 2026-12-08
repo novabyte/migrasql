@@ -1,0 +1,561 @@
+// Copyright 2026 Christopher Molozian, and contributors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package cli
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"github.com/novabyte/migrasql"
+)
+
+// Exit statuses returned by Run.
+const (
+	// ExitOK means the command succeeded.
+	ExitOK = 0
+	// ExitError means the command failed.
+	ExitError = 1
+	// ExitUsage means the command line was invalid.
+	ExitUsage = 2
+)
+
+// defaultURLEnv is the environment variable which holds the database URL.
+const defaultURLEnv = "DATABASE_URL"
+
+// Options configures Run and Main. The zero value reads migrations from the
+// directory named by -dir and opens the database with sql.Open.
+type Options struct {
+	// Source, if set, provides the migrations instead of the directory
+	// named by -dir, for example migrations embedded in the program with
+	// an embed.FS and migrasql.FSMigrationSource. The new command still
+	// writes files to -dir.
+	Source migrasql.MigrationSource
+	// Open, if set, opens the database instead of sql.Open. It receives
+	// the database/sql driver name and data source name chosen from the
+	// database URL and the -driver flag.
+	Open func(ctx context.Context, driver, dsn string) (*sql.DB, error)
+	// Name is the program name shown in help. Empty means "migrasql".
+	Name string
+	// Stdout receives command output. Nil means os.Stdout.
+	Stdout io.Writer
+	// Stderr receives errors, warnings and help. Nil means os.Stderr.
+	Stderr io.Writer
+	// Getenv reads environment variables. Nil means os.Getenv.
+	Getenv func(string) string
+}
+
+// Main runs the command line tool with the program's arguments and exits
+// with its status. An interrupt or termination signal cancels the running
+// command, which still releases the migration lock before exiting.
+func Main(opts Options) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := Run(ctx, os.Args[1:], opts)
+	stop()
+	os.Exit(code)
+}
+
+type config struct {
+	url             string
+	urlEnv          string
+	driver          string
+	dir             string
+	table           string
+	schema          string
+	lock            string
+	timeout         time.Duration
+	allowOutOfOrder bool
+	allowMissing    bool
+	allowNoDown     bool
+	rejectChanged   bool
+	verbose         bool
+	logFormat       string
+}
+
+type runner struct {
+	opts   Options
+	cfg    config
+	name   string
+	stdout io.Writer
+	stderr io.Writer
+	getenv func(string) string
+}
+
+type command struct {
+	name    string
+	args    string
+	summary string
+	// setup registers the command's flags and returns the function which
+	// runs it with the remaining arguments.
+	setup func(r *runner, fs *flag.FlagSet) func(ctx context.Context, args []string) error
+}
+
+// usageError is an error in how a command was called, which is reported
+// with the command's help.
+type usageError struct {
+	msg string
+}
+
+func (e *usageError) Error() string { return e.msg }
+
+func usagef(format string, args ...any) error {
+	return &usageError{msg: fmt.Sprintf(format, args...)}
+}
+
+func commands() []command {
+	return []command{
+		{name: "up", summary: "Apply pending migrations", setup: (*runner).upCommand},
+		{name: "down", summary: "Roll back the last applied migration, or more with -n, -to or -all", setup: (*runner).downCommand},
+		{name: "mark", summary: "Record pending migrations as applied without running them", setup: (*runner).markCommand},
+		{name: "unmark", summary: "Remove applied migrations from the history without rolling them back", setup: (*runner).unmarkCommand},
+	}
+}
+
+// Run runs the command line tool with args, which do not include the program
+// name, and returns the exit status.
+func Run(ctx context.Context, args []string, opts Options) int {
+	r := &runner{
+		opts:   opts,
+		cfg:    config{urlEnv: defaultURLEnv, dir: "migrations", lock: "auto", logFormat: "text"},
+		name:   opts.Name,
+		stdout: opts.Stdout,
+		stderr: opts.Stderr,
+		getenv: opts.Getenv,
+	}
+	if r.name == "" {
+		r.name = "migrasql"
+	}
+	if r.stdout == nil {
+		r.stdout = os.Stdout
+	}
+	if r.stderr == nil {
+		r.stderr = os.Stderr
+	}
+	if r.getenv == nil {
+		r.getenv = os.Getenv
+	}
+
+	global := flag.NewFlagSet(r.name, flag.ContinueOnError)
+	global.SetOutput(r.stderr)
+	r.globalFlags(global)
+	global.Usage = func() { r.usage(global) }
+	if err := global.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return ExitOK
+		}
+		return ExitUsage
+	}
+	if global.NArg() == 0 {
+		r.usage(global)
+		return ExitUsage
+	}
+
+	name, rest := global.Arg(0), global.Args()[1:]
+	if name == "help" {
+		return r.help(global, rest)
+	}
+	var cmd *command
+	for _, c := range commands() {
+		if c.name == name {
+			cmd = &c
+			break
+		}
+	}
+	if cmd == nil {
+		fmt.Fprintf(r.stderr, "%s: unknown command %q, run \"%s help\" for a list\n", r.name, name, r.name)
+		return ExitUsage
+	}
+
+	fs := r.commandFlags(*cmd)
+	run := cmd.setup(r, fs)
+	if err := fs.Parse(rest); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return ExitOK
+		}
+		return ExitUsage
+	}
+
+	if r.cfg.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, r.cfg.timeout)
+		defer cancel()
+	}
+	if err := run(ctx, fs.Args()); err != nil {
+		var usage *usageError
+		if errors.As(err, &usage) {
+			fmt.Fprintf(r.stderr, "%s %s: %v\n", r.name, cmd.name, err)
+			fs.Usage()
+			return ExitUsage
+		}
+		if r.cfg.logFormat == "json" {
+			r.jsonLogger(slog.LevelInfo).Error("command failed", "command", cmd.name, "error", err.Error())
+		} else {
+			fmt.Fprintf(r.stderr, "%s %s: %v\n", r.name, cmd.name, err)
+		}
+		return ExitError
+	}
+	return ExitOK
+}
+
+// globalFlags registers the flags every command accepts. The defaults are the
+// current configuration, so the flags can be given before or after the command
+// name.
+func (r *runner) globalFlags(fs *flag.FlagSet) {
+	c := &r.cfg
+	fs.StringVar(&c.url, "url", c.url, "database `URL`, such as postgres://user:pass@host/db, mysql://user:pass@host/db or sqlite:path.db (default $"+defaultURLEnv+")")
+	fs.StringVar(&c.urlEnv, "url-env", c.urlEnv, "environment variable which holds the database URL when -url is not given")
+	fs.StringVar(&c.driver, "driver", c.driver, "database/sql `driver` name, chosen from the URL scheme when empty; the URL is passed to it unchanged")
+	fs.StringVar(&c.dir, "dir", c.dir, "`directory` of migration files")
+	fs.StringVar(&c.table, "table", c.table, "history table `name` (default "+migrasql.DefaultTable+")")
+	fs.StringVar(&c.schema, "schema", c.schema, "`schema` which holds the history table")
+	fs.StringVar(&c.lock, "lock", c.lock, "lock while migrating: auto, postgres, mysql or none (auto locks on PostgreSQL and MySQL)")
+	fs.DurationVar(&c.timeout, "timeout", c.timeout, "stop the command after this `duration`, including waiting for the lock (default no limit)")
+	fs.BoolVar(&c.allowOutOfOrder, "allow-out-of-order", c.allowOutOfOrder, "apply pending migrations which sort before applied ones")
+	fs.BoolVar(&c.allowMissing, "allow-missing", c.allowMissing, "allow applied migrations which are not in the source")
+	fs.BoolVar(&c.allowNoDown, "allow-no-down", c.allowNoDown, "roll back migrations without Down statements by only removing them from the history")
+	fs.BoolVar(&c.rejectChanged, "reject-changed", c.rejectChanged, "fail instead of warning when an applied migration was edited after it was applied, which also makes status exit with an error")
+	fs.BoolVar(&c.verbose, "v", c.verbose, "also report each statement and waits for the lock")
+	fs.StringVar(&c.logFormat, "log-format", c.logFormat, "progress `format`: text, or json for JSON lines on stderr, such as for CI")
+}
+
+func (r *runner) commandFlags(cmd command) *flag.FlagSet {
+	fs := flag.NewFlagSet(r.name+" "+cmd.name, flag.ContinueOnError)
+	fs.SetOutput(r.stderr)
+	r.globalFlags(fs)
+	fs.Usage = func() {
+		usage := r.name + " " + cmd.name + " [flags]"
+		if cmd.args != "" {
+			usage += " " + cmd.args
+		}
+		fmt.Fprintf(fs.Output(), "Usage: %s\n\n%s.\n\nFlags:\n", usage, cmd.summary)
+		fs.PrintDefaults()
+	}
+	return fs
+}
+
+func (r *runner) usage(fs *flag.FlagSet) {
+	w := fs.Output()
+	fmt.Fprintf(w, "Usage: %s [flags] <command> [command flags]\n\nCommands:\n", r.name)
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	for _, c := range commands() {
+		fmt.Fprintf(tw, "  %s\t%s\n", c.name, c.summary)
+	}
+	fmt.Fprintf(tw, "  help\tShow help for a command\n")
+	tw.Flush()
+	fmt.Fprintf(w, "\nFlags, which may also follow the command:\n")
+	fs.PrintDefaults()
+	fmt.Fprintf(w, "\nThe database URL is read from $%s unless -url or -url-env is given.\n", defaultURLEnv)
+}
+
+func (r *runner) help(global *flag.FlagSet, args []string) int {
+	if len(args) == 0 {
+		global.SetOutput(r.stdout)
+		r.usage(global)
+		return ExitOK
+	}
+	for _, c := range commands() {
+		if c.name == args[0] {
+			fs := r.commandFlags(c)
+			c.setup(r, fs)
+			fs.SetOutput(r.stdout)
+			fs.Usage()
+			return ExitOK
+		}
+	}
+	fmt.Fprintf(r.stderr, "%s help: unknown command %q\n", r.name, args[0])
+	return ExitUsage
+}
+
+func noArgs(args []string) error {
+	if len(args) > 0 {
+		return usagef("unexpected argument %q", args[0])
+	}
+	return nil
+}
+
+func (r *runner) source() migrasql.MigrationSource {
+	if r.opts.Source != nil {
+		return r.opts.Source
+	}
+	return &migrasql.DirMigrationSource{Dir: r.cfg.dir}
+}
+
+func (r *runner) databaseURL() string {
+	if r.cfg.url != "" {
+		return r.cfg.url
+	}
+	return r.getenv(r.cfg.urlEnv)
+}
+
+// migrator opens the database and returns a Migrator for it, which prints
+// progress, and a function which closes the database.
+func (r *runner) migrator(ctx context.Context) (*migrasql.Migrator, func(), error) {
+	if _, err := lockFor(r.cfg.lock, engineUnknown); err != nil {
+		return nil, nil, &usageError{msg: err.Error()}
+	}
+	onEvent, err := r.eventHandler()
+	if err != nil {
+		return nil, nil, err
+	}
+	rawURL := r.databaseURL()
+	if rawURL == "" && r.cfg.urlEnv != defaultURLEnv {
+		return nil, nil, fmt.Errorf("no database URL, $%s is empty and -url is not set", r.cfg.urlEnv)
+	}
+	db, err := resolveDatabase(rawURL, r.cfg.driver, sql.Drivers(), r.opts.Open == nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	lock, err := lockFor(r.cfg.lock, db.engine)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var handle *sql.DB
+	if r.opts.Open != nil {
+		handle, err = r.opts.Open(ctx, db.driver, db.dsn)
+	} else {
+		handle, err = sql.Open(db.driver, db.dsn)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("open %s: %w", redactURL(rawURL), err)
+	}
+
+	m := &migrasql.Migrator{
+		DB:              handle,
+		Source:          r.source(),
+		Lock:            lock,
+		Table:           r.cfg.table,
+		Schema:          r.cfg.schema,
+		AllowOutOfOrder: r.cfg.allowOutOfOrder,
+		AllowMissing:    r.cfg.allowMissing,
+		AllowNoDown:     r.cfg.allowNoDown,
+		RejectChanged:   r.cfg.rejectChanged,
+		OnEvent:         onEvent,
+	}
+	return m, func() { handle.Close() }, nil
+}
+
+// eventHandler returns how progress is reported: readable lines from
+// printEvent, or JSON records on stderr from migrasql.LogEvents, which -v
+// lowers to the debug level so statements and lock waits are included.
+func (r *runner) eventHandler() (func(migrasql.Event), error) {
+	switch r.cfg.logFormat {
+	case "text":
+		return r.printEvent, nil
+	case "json":
+		level := slog.LevelInfo
+		if r.cfg.verbose {
+			level = slog.LevelDebug
+		}
+		return migrasql.LogEvents(r.jsonLogger(level)), nil
+	default:
+		return nil, usagef("-log-format is %q, want text or json", r.cfg.logFormat)
+	}
+}
+
+// jsonLogger writes JSON records to stderr for -log-format json, so a failed
+// command's error is a record like its progress.
+func (r *runner) jsonLogger(level slog.Level) *slog.Logger {
+	return slog.New(slog.NewJSONHandler(r.stderr, &slog.HandlerOptions{Level: level}))
+}
+
+func (r *runner) printEvent(event migrasql.Event) {
+	verb := map[[2]bool]string{
+		{false, false}: "applying",
+		{true, false}:  "rolling back",
+		{false, true}:  "marking applied",
+		{true, true}:   "marking not applied",
+	}[[2]bool{event.Direction == migrasql.Down, event.Marked}]
+	indent := ""
+	if r.cfg.verbose {
+		indent = "  "
+	}
+	switch event.Kind {
+	case migrasql.EventChanged:
+		fmt.Fprintf(r.stderr, "warning: %s was changed after it was applied, its Up statements no longer match the recorded checksum\n", event.Migration.ID)
+	case migrasql.EventLockWaiting:
+		if r.cfg.verbose {
+			fmt.Fprintln(r.stderr, "waiting for the migration lock")
+		}
+	case migrasql.EventLocked:
+		if r.cfg.verbose {
+			fmt.Fprintf(r.stderr, "acquired the migration lock (%s)\n", event.Duration.Round(time.Millisecond))
+		}
+	case migrasql.EventStarted:
+		if r.cfg.verbose {
+			fmt.Fprintf(r.stdout, "%s %s\n", verb, event.Migration.ID)
+		} else {
+			fmt.Fprintf(r.stdout, "%s %s ... ", verb, event.Migration.ID)
+		}
+	case migrasql.EventStatement:
+		if r.cfg.verbose {
+			location := fmt.Sprintf("statement %d of %d", event.StatementNumber, event.Statements)
+			if event.Line > 0 {
+				location += fmt.Sprintf(" on line %d", event.Line)
+			}
+			fmt.Fprintf(r.stdout, "  %s (%s): %s\n", location, event.Duration.Round(time.Millisecond), abbreviate(event.Statement))
+		}
+	case migrasql.EventCompleted:
+		fmt.Fprintf(r.stdout, "%sdone (%s)\n", indent, event.Duration.Round(time.Millisecond))
+	case migrasql.EventFailed:
+		fmt.Fprintf(r.stdout, "%sfailed (%s)\n", indent, event.Duration.Round(time.Millisecond))
+	}
+}
+
+// selection holds the flags which choose migrations.
+type selection struct {
+	max    int
+	target string
+	all    bool
+	dryRun bool
+}
+
+func (s *selection) register(fs *flag.FlagSet, direction migrasql.MigrationDirection, withDryRun bool) {
+	if direction == migrasql.Up {
+		fs.IntVar(&s.max, "n", 0, "apply at most `N` migrations (default all pending)")
+		fs.StringVar(&s.target, "to", "", "apply pending migrations up to and including this migration `ID`")
+	} else {
+		fs.IntVar(&s.max, "n", 1, "roll back at most `N` migrations")
+		fs.StringVar(&s.target, "to", "", "roll back the migrations applied after this migration `ID`, which stays applied")
+		fs.BoolVar(&s.all, "all", false, "roll back every applied migration")
+	}
+	if withDryRun {
+		fs.BoolVar(&s.dryRun, "dry-run", false, "print the SQL which would run instead of running it")
+	}
+}
+
+func (s *selection) options(fs *flag.FlagSet, direction migrasql.MigrationDirection) (migrasql.ExecOptions, error) {
+	if s.max < 0 {
+		return migrasql.ExecOptions{}, usagef("-n is %d, want zero or more", s.max)
+	}
+	opts := migrasql.ExecOptions{Max: s.max, Target: s.target}
+	if direction == migrasql.Down {
+		nSet := false
+		fs.Visit(func(f *flag.Flag) { nSet = nSet || f.Name == "n" })
+		switch {
+		case s.all && (nSet || s.target != ""):
+			return opts, usagef("-all cannot be combined with -n or -to")
+		case s.all:
+			opts.Max = 0
+		case s.target != "" && !nSet:
+			opts.Max = 0
+		}
+	}
+	return opts, nil
+}
+
+func (r *runner) execCommand(fs *flag.FlagSet, direction migrasql.MigrationDirection, mark bool) func(context.Context, []string) error {
+	var sel selection
+	sel.register(fs, direction, !mark)
+	return func(ctx context.Context, args []string) error {
+		if err := noArgs(args); err != nil {
+			return err
+		}
+		opts, err := sel.options(fs, direction)
+		if err != nil {
+			return err
+		}
+		m, closeDB, err := r.migrator(ctx)
+		if err != nil {
+			return err
+		}
+		defer closeDB()
+
+		if sel.dryRun {
+			m.OnEvent = nil
+			planned, err := m.Plan(ctx, direction, opts)
+			if err != nil {
+				return err
+			}
+			r.printPlan(planned, direction)
+			return nil
+		}
+
+		var done []*migrasql.Migration
+		if mark {
+			done, err = m.Mark(ctx, direction, opts)
+		} else {
+			done, err = m.Exec(ctx, direction, opts)
+		}
+		if err != nil {
+			return err
+		}
+		if len(done) == 0 {
+			if direction == migrasql.Up {
+				fmt.Fprintln(r.stdout, "no pending migrations")
+			} else {
+				fmt.Fprintln(r.stdout, "no applied migrations to roll back")
+			}
+		}
+		return nil
+	}
+}
+
+func (r *runner) printPlan(planned []*migrasql.Migration, direction migrasql.MigrationDirection) {
+	if len(planned) == 0 {
+		fmt.Fprintf(r.stdout, "-- no migrations to run %s\n", direction)
+		return
+	}
+	for i, migration := range planned {
+		statements, noTransaction := migration.UpStatements, migration.NoTransactionUp
+		if direction == migrasql.Down {
+			statements, noTransaction = migration.DownStatements, migration.NoTransactionDown
+		}
+		if i > 0 {
+			fmt.Fprintln(r.stdout)
+		}
+		note := ""
+		if noTransaction {
+			note = " notransaction"
+		}
+		fmt.Fprintf(r.stdout, "-- %s %s%s\n", direction, migration.ID, note)
+		for _, statement := range statements {
+			fmt.Fprintf(r.stdout, "%s;\n", statement)
+		}
+	}
+}
+
+func (r *runner) upCommand(fs *flag.FlagSet) func(context.Context, []string) error {
+	return r.execCommand(fs, migrasql.Up, false)
+}
+
+func (r *runner) downCommand(fs *flag.FlagSet) func(context.Context, []string) error {
+	return r.execCommand(fs, migrasql.Down, false)
+}
+
+func (r *runner) markCommand(fs *flag.FlagSet) func(context.Context, []string) error {
+	return r.execCommand(fs, migrasql.Up, true)
+}
+
+func (r *runner) unmarkCommand(fs *flag.FlagSet) func(context.Context, []string) error {
+	return r.execCommand(fs, migrasql.Down, true)
+}
+
+func abbreviate(statement string) string {
+	const limit = 60
+	if len(statement) <= limit {
+		return statement
+	}
+	return statement[:limit] + "..."
+}

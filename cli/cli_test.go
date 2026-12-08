@@ -15,6 +15,7 @@
 package cli
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 )
@@ -177,5 +178,57 @@ func TestRedactURL(t *testing.T) {
 	}
 	if got, want := redactURL("sqlite:app.db"), "sqlite:app.db"; got != want {
 		t.Errorf("redactURL() = %q, want %q", got, want)
+	}
+}
+
+type result struct {
+	code           int
+	stdout, stderr string
+}
+
+func run(t *testing.T, opts Options, env map[string]string, args ...string) result {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	opts.Stdout, opts.Stderr = &stdout, &stderr
+	opts.Getenv = func(key string) string { return env[key] }
+	code := Run(t.Context(), args, opts)
+	return result{code: code, stdout: stdout.String(), stderr: stderr.String()}
+}
+
+func TestUsage(t *testing.T) {
+	cases := []struct {
+		name       string
+		args       []string
+		wantCode   int
+		wantStdout string
+		wantStderr string
+	}{
+		{name: "no command", wantCode: ExitUsage, wantStderr: "Usage: migrasql [flags] <command>"},
+		{name: "unknown command", args: []string{"sideways"}, wantCode: ExitUsage, wantStderr: `unknown command "sideways"`},
+		{name: "help command", args: []string{"help", "down"}, wantCode: ExitOK, wantStdout: "roll back every applied migration"},
+		{name: "help unknown command", args: []string{"help", "sideways"}, wantCode: ExitUsage, wantStderr: `unknown command "sideways"`},
+		{name: "-h", args: []string{"-h"}, wantCode: ExitOK, wantStderr: "Commands:"},
+		{name: "unknown flag", args: []string{"up", "-x"}, wantCode: ExitUsage, wantStderr: "flag provided but not defined: -x"},
+		{name: "negative n", args: []string{"up", "-n", "-1"}, wantCode: ExitUsage, wantStderr: "-n is -1"},
+		{name: "all with n", args: []string{"down", "-all", "-n", "2"}, wantCode: ExitUsage, wantStderr: "-all cannot be combined"},
+		{name: "invalid lock", args: []string{"-url", "postgres://h/db", "up", "-lock", "table"}, wantCode: ExitUsage, wantStderr: `-lock is "table"`},
+		{name: "invalid log format", args: []string{"-url", "postgres://h/db", "up", "-log-format", "xml"}, wantCode: ExitUsage, wantStderr: `-log-format is "xml", want text or json`},
+		{name: "help lists verbose and log format", args: []string{"help", "up"}, wantCode: ExitOK, wantStdout: "-log-format format"},
+		{name: "no url", args: []string{"up"}, wantCode: ExitError, wantStderr: "no database URL, set DATABASE_URL"},
+		{name: "empty url env", args: []string{"-url-env", "APP_DB", "up"}, wantCode: ExitError, wantStderr: "$APP_DB is empty"},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			got := run(t, Options{}, nil, tt.args...)
+			if got.code != tt.wantCode {
+				t.Errorf("Run() = %d, want %d\nstdout: %s\nstderr: %s", got.code, tt.wantCode, got.stdout, got.stderr)
+			}
+			if !strings.Contains(got.stdout, tt.wantStdout) {
+				t.Errorf("stdout = %q, want it to contain %q", got.stdout, tt.wantStdout)
+			}
+			if !strings.Contains(got.stderr, tt.wantStderr) {
+				t.Errorf("stderr = %q, want it to contain %q", got.stderr, tt.wantStderr)
+			}
+		})
 	}
 }
