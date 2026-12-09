@@ -1,0 +1,21 @@
+module github.com/novabyte/migrasql/cmd/migrasql
+
+go 1.25.0
+
+require (
+	github.com/jackc/pgx/v5 v5.10.0
+	github.com/novabyte/migrasql v0.0.0
+)
+
+require (
+	github.com/jackc/pgpassfile v1.0.0 // indirect
+	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
+	github.com/jackc/puddle/v2 v2.2.2 // indirect
+	golang.org/x/sync v0.17.0 // indirect
+	golang.org/x/text v0.29.0 // indirect
+)
+
+// The replace directive is for development before the first release. Before
+// tagging cmd/migrasql/vX.Y.Z, tag the library, then replace this with a
+// require of that version, because dependents ignore replace directives.
+replace github.com/novabyte/migrasql => ../..
