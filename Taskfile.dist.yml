@@ -1,0 +1,58 @@
+version: "3"
+
+tasks:
+    default:
+        desc: "Format check, vet and test every Go module."
+        cmds:
+        -   task: fmt
+        -   task: vet
+        -   task: test
+        precondition:
+        -   sh: 'go version'
+            msg: 'Go compiler must be installed, and on the system path.'
+
+    fmt:
+        desc: "Report Go files which need gofmt."
+        cmds:
+        - test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+        precondition:
+        -   sh: 'go version'
+            msg: 'Go compiler must be installed, and on the system path.'
+
+    vet:
+        desc: "Vet the library, tests, and CMD modules."
+        cmds:
+        - go vet ./...
+        - cd tests && go vet ./...
+        - cd cmd/migrasql && go vet ./...
+        precondition:
+        -   sh: 'go version'
+            msg: 'Go compiler must be installed, and on the system path.'
+
+    test:
+        desc: "Run library, mocked, and database tests (set MIGRASQL_TEST_POSTGRES_URL or MIGRASQL_TEST_MYSQL_DSN for real databases)"
+        cmds:
+        - go test -race -timeout 5m ./...
+        - cd tests && go test -race -timeout 5m ./...
+        precondition:
+        -   sh: 'go version'
+            msg: 'Go compiler must be installed, and on the system path.'
+
+    fuzz:
+        desc: "Fuzz the SQL parser."
+        cmds:
+        - go test -run '^$' -fuzz FuzzParse -fuzztime {{ .FUZZTIME }} ./internal/parse
+        precondition:
+        -   sh: 'go version'
+            msg: 'Go compiler must be installed, and on the system path.'
+        vars:
+            FUZZTIME: '{{ .FUZZTIME | default "60s" }}'
+
+    build:
+        desc: "Build the migrasql command."
+        cmds:
+        - go build -o ../../bin/migrasql .
+        dir: 'cmd/migrasql'
+        precondition:
+        -   sh: 'go version'
+            msg: 'Go compiler must be installed, and on the system path.'
