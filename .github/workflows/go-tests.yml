@@ -5,21 +5,21 @@ on:
         branches: [ "main" ]
         paths:
         - "**/*.go"
-        - "**/*_test.go"
         - "**/go.mod"
         - "**/go.sum"
-        - "testdata/**"
+        - "**/testdata/**"
+        - ".github/workflows/**"
     push:
         branches: [ "main" ]
         paths:
         - "**/*.go"
-        - "**/*_test.go"
         - "**/go.mod"
         - "**/go.sum"
-        - "testdata/**"
+        - "**/testdata/**"
+        - ".github/workflows/**"
 
 jobs:
-    test:
+    lint:
         runs-on: ubuntu-latest
         steps:
         -   name: "Checkout repository"
@@ -28,21 +28,96 @@ jobs:
         -   name: "Set up Go toolchain"
             uses: actions/setup-go@v5
             with:
-                go-version: '1.26'
+                go-version: "stable"
+                cache-dependency-path: "**/go.sum"
 
-        -   name: "Cache Go modules"
-            uses: actions/cache@v4
+        -   name: "Check formatting"
+            run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+
+        -   name: "Vet library"
+            run: go vet ./...
+
+        -   name: "Vet tests module"
+            working-directory: tests
+            run: go vet ./...
+
+        -   name: "Vet and build command"
+            working-directory: cmd/migrasql
+            run: go vet ./... && go build ./...
+
+    library:
+        runs-on: ubuntu-latest
+        strategy:
+            matrix:
+                go-version: [ "1.25.x", "stable" ]
+        steps:
+        -   name: "Checkout repository"
+            uses: actions/checkout@v4
+
+        -   name: "Set up Go toolchain"
+            uses: actions/setup-go@v5
             with:
-                path: |
-                    ~/go/pkg/mod
-                    ~/.cache/go-build
-                key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
-                restore-keys: |
-                    ${{ runner.os }}-go-
+                go-version: ${{ matrix.go-version }}
+                cache-dependency-path: "**/go.sum"
 
         -   name: "Run tests"
-            run: go test ./...
+            run: go test -race -timeout 5m ./...
 
-        -   name: "Run mocked database tests"
+        -   name: "Fuzz the SQL parser briefly"
+            run: go test -run '^$' -fuzz FuzzParse -fuzztime 30s ./internal/parse
+
+    databases:
+        runs-on: ubuntu-latest
+        services:
+            postgres:
+                image: postgres:17
+                env:
+                    POSTGRES_PASSWORD: postgres
+                ports: [ "5432:5432" ]
+                options: >-
+                    --health-cmd "pg_isready -U postgres"
+                    --health-interval 5s
+                    --health-timeout 5s
+                    --health-retries 10
+            mysql:
+                image: mysql:8.4
+                env:
+                    MYSQL_ROOT_PASSWORD: mysql
+                ports: [ "3306:3306" ]
+                options: >-
+                    --health-cmd "mysqladmin ping -h 127.0.0.1 -pmysql"
+                    --health-interval 5s
+                    --health-timeout 5s
+                    --health-retries 20
+            mariadb:
+                image: mariadb:11
+                env:
+                    MARIADB_ROOT_PASSWORD: mariadb
+                ports: [ "3307:3306" ]
+                options: >-
+                    --health-cmd "healthcheck.sh --connect --innodb_initialized"
+                    --health-interval 5s
+                    --health-timeout 5s
+                    --health-retries 20
+        steps:
+        -   name: "Checkout repository"
+            uses: actions/checkout@v4
+
+        -   name: "Set up Go toolchain"
+            uses: actions/setup-go@v5
+            with:
+                go-version: "stable"
+                cache-dependency-path: "**/go.sum"
+
+        -   name: "Run mocked and PostgreSQL, MySQL and SQLite tests"
             working-directory: tests
-            run: go test ./...
+            env:
+                MIGRASQL_TEST_POSTGRES_URL: "postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable"
+                MIGRASQL_TEST_MYSQL_DSN: "root:mysql@tcp(127.0.0.1:3306)/"
+            run: go test -race -timeout 5m ./...
+
+        -   name: "Run MariaDB tests"
+            working-directory: tests
+            env:
+                MIGRASQL_TEST_MYSQL_DSN: "root:mariadb@tcp(127.0.0.1:3307)/"
+            run: go test -race -timeout 5m -run Integration ./...
