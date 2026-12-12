@@ -559,3 +559,20 @@ func TestLineCommentEnds(t *testing.T) {
 		}
 	}
 }
+
+func TestUnclosedLine(t *testing.T) {
+	cases := map[string]string{
+		"SELECT\n'abc\n\n":         "unclosed string starting on line 2",
+		"SELECT\n\nE'abc\n":        "unclosed string starting on line 3",
+		"SELECT \"abc\n":           "unclosed quoted identifier starting on line 1",
+		"SELECT 1;\n$tag$ x\n y\n": "unclosed dollar-quoted string starting on line 2",
+		"SELECT 1;\n\n/* a\n":      "unclosed block comment starting on line 3",
+	}
+	for input, want := range cases {
+		tokens := lex(input)
+		last := tokens[len(tokens)-1]
+		if last.Type != Error || last.Val != want {
+			t.Errorf("lex(%q): last token %s, want Error %q", input, last, want)
+		}
+	}
+}

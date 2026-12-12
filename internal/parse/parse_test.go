@@ -601,6 +601,18 @@ func TestParseErrors(t *testing.T) {
 			name:  "copy from stdin",
 			input: "SELECT 1;\nCOPY t FROM STDIN;\n1\tfoo\n\\.\n",
 			want:  "parse: COPY ... FROM STDIN on line 2 is not supported, its data rows are not SQL",
+		}, {
+			name:  "unclosed string",
+			input: "SELECT 1;\nSELECT 'abc;\nSELECT 2;\n",
+			want:  "parse: unclosed string starting on line 2",
+		}, {
+			name:  "unclosed dollar-quoted string",
+			input: "-- +migrate Up\nCREATE FUNCTION f() RETURNS int AS $body$\nSELECT 1;\n",
+			want:  "parse: unclosed dollar-quoted string starting on line 2",
+		}, {
+			name:  "unclosed block comment",
+			input: "SELECT 1;\n/* note\nSELECT 2;\n",
+			want:  "parse: unclosed block comment starting on line 2",
 		},
 	}
 	for _, tt := range cases {

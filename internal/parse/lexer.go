@@ -168,7 +168,7 @@ func (l *Lexer) current() string {
 
 func (l *Lexer) emit(t TokenType, val string) {
 	l.tokens <- Token{Line: l.line, Type: t, Val: val, Gap: l.gap}
-	l.start = l.pos
+	l.start, l.startLine = l.pos, l.line
 	if t == Comment {
 		l.widenGap(GapSpace)
 	} else {
@@ -194,11 +194,13 @@ func (l *Lexer) whitespace(r rune) {
 }
 
 func (l *Lexer) ignore() {
-	l.start = l.pos
+	l.start, l.startLine = l.pos, l.line
 }
 
+// errorf emits an Error token on the line where the current token started,
+// and stops the lexer.
 func (l *Lexer) errorf(format string, args ...any) stateFn {
-	l.tokens <- Token{Line: l.line, Type: Error, Val: fmt.Sprintf(format, args...)}
+	l.tokens <- Token{Line: l.startLine, Type: Error, Val: fmt.Sprintf(format, args...)}
 	return nil
 }
 
@@ -318,7 +320,7 @@ func lexBlockComment(l *Lexer) stateFn {
 		r := l.next()
 		switch {
 		case r == eof:
-			return l.errorf("unclosed block comment")
+			return l.errorf("unclosed block comment starting on line %d", l.startLine)
 		case r == '/' && l.peek() == '*':
 			l.next()
 			depth++
@@ -343,7 +345,7 @@ func lexString(l *Lexer) stateFn {
 		r := l.next()
 		switch {
 		case r == eof:
-			return l.errorf("unclosed string")
+			return l.errorf("unclosed string starting on line %d", l.startLine)
 		case r == '\'':
 			if l.peek() == '\'' {
 				l.next()
@@ -360,7 +362,7 @@ func lexEscapeString(l *Lexer) stateFn {
 		r := l.next()
 		switch {
 		case r == eof:
-			return l.errorf("unclosed string")
+			return l.errorf("unclosed string starting on line %d", l.startLine)
 		case r == '\\':
 			l.next() // escaped character
 		case r == '\'':
@@ -379,7 +381,7 @@ func lexQuotedIdent(l *Lexer) stateFn {
 		r := l.next()
 		switch {
 		case r == eof:
-			return l.errorf("unclosed quoted identifier")
+			return l.errorf("unclosed quoted identifier starting on line %d", l.startLine)
 		case r == '"':
 			if l.peek() == '"' {
 				l.next()
@@ -411,7 +413,7 @@ func lexDollarString(delim string) stateFn {
 	return func(l *Lexer) stateFn {
 		for {
 			if l.pos >= len(l.input) {
-				return l.errorf("unclosed dollar-quoted string")
+				return l.errorf("unclosed dollar-quoted string starting on line %d", l.startLine)
 			}
 			if strings.HasPrefix(l.input[l.pos:], delim) {
 				for i := 0; i < len(delim); i++ {
