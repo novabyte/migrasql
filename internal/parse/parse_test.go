@@ -525,6 +525,13 @@ func TestParseStatements(t *testing.T) {
 			input:      "SELECT a$b$ FROM t; SELECT $$a$$;",
 			wants:      []Kind{KindSelect, KindSelect},
 			wantBodies: []string{"SELECT a$b$ FROM t", "SELECT $$a$$"},
+		}, {
+			name: "non-ascii names are not keywords",
+			input: `
+				CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET éend = 1, beginé = 2; END;
+				SELECT 1;
+			`,
+			wants: []Kind{KindCreate, KindSelect},
 		},
 	}
 	for _, tt := range cases {
@@ -707,6 +714,10 @@ func TestStatementBody(t *testing.T) {
 			name:  "dollar inside identifier",
 			input: "SELECT a$b$, x$1 FROM t WHERE y = $1;",
 			want:  "SELECT a$b$, x$1 FROM t WHERE y = $1",
+		}, {
+			name:  "non-ascii names are kept",
+			input: "CREATE TABLE café (naïve text, 名前 text);",
+			want:  "CREATE TABLE café (naïve text, 名前 text)",
 		},
 	}
 	for _, tt := range cases {

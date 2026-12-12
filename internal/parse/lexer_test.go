@@ -433,9 +433,71 @@ func TestIdentDollar(t *testing.T) {
 	}
 }
 
-func TestOtherCharInvalidUTF8(t *testing.T) {
-	tokens := lex("a\xffb")
-	if len(tokens) != 4 || tokens[1].Type != OtherChar || tokens[1].Val != "\xff" {
-		t.Errorf("got %v, want the invalid byte as an OtherChar unchanged", tokens)
+func TestInvalidUTF8(t *testing.T) {
+	cases := []struct {
+		input string
+		want  []Token
+	}{
+		{"a\xffb", []Token{{Type: Ident, Val: "a\xffb"}}},
+		{",\xff,", []Token{{Type: OtherChar, Val: ","}, {Type: Ident, Val: "\xff"}, {Type: OtherChar, Val: ","}}},
+		{"x \xe2\x82", []Token{{Type: Ident, Val: "x"}, {Type: Ident, Val: "\xe2\x82"}}},
+	}
+	for _, tt := range cases {
+		tokens := lex(tt.input)
+		if last := tokens[len(tokens)-1]; last.Type != EOF {
+			t.Fatalf("lex(%q): last token %s, want EOF", tt.input, last)
+		}
+		tokens = tokens[:len(tokens)-1]
+		if len(tokens) != len(tt.want) {
+			t.Fatalf("lex(%q): got %v, want %v", tt.input, tokens, tt.want)
+		}
+		for i, want := range tt.want {
+			if tokens[i].Type != want.Type || tokens[i].Val != want.Val {
+				t.Errorf("lex(%q) token %d: got %s, want %s %q unchanged", tt.input, i, tokens[i], want.Type, want.Val)
+			}
+		}
+	}
+}
+
+func TestNonASCIIIdent(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  []Token
+	}{
+		{
+			name:  "accented name",
+			input: "SET éend = 1",
+			want:  []Token{{Type: Ident, Val: "SET"}, {Type: Ident, Val: "éend"}, {Type: OtherChar, Val: "="}, {Type: OtherChar, Val: "1"}},
+		}, {
+			name:  "name of other scripts",
+			input: "日本語_1 x",
+			want:  []Token{{Type: Ident, Val: "日本語_1"}, {Type: Ident, Val: "x"}},
+		}, {
+			name:  "non-ascii after ascii",
+			input: "café",
+			want:  []Token{{Type: Ident, Val: "café"}},
+		}, {
+			name:  "non-ascii dollar quote tag",
+			input: "$é$ ; $é$",
+			want:  []Token{{Type: String, Val: "$é$ ; $é$"}},
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			tokens := lex(tt.input)
+			if last := tokens[len(tokens)-1]; last.Type != EOF {
+				t.Fatalf("lex(%q): last token %s, want EOF", tt.input, last)
+			}
+			tokens = tokens[:len(tokens)-1]
+			if len(tokens) != len(tt.want) {
+				t.Fatalf("lex(%q): got %v, want %v", tt.input, tokens, tt.want)
+			}
+			for i, want := range tt.want {
+				if tokens[i].Type != want.Type || tokens[i].Val != want.Val {
+					t.Errorf("token %d: got %s, want %s %q", i, tokens[i], want.Type, want.Val)
+				}
+			}
+		})
 	}
 }

@@ -459,8 +459,12 @@ func isDollarTagContinue(r rune) bool {
 	return isIdentStart(r) || (r >= '0' && r <= '9')
 }
 
+// isIdentStart includes every character outside ASCII, as Postgres, MySQL and
+// SQLite all allow them in names, so a name such as été or a dollar quote tag
+// such as $é$ is read whole. An invalid UTF-8 byte counts too, and is kept
+// unchanged because token values are slices of the source.
 func isIdentStart(r rune) bool {
-	return r == '_' || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z')
+	return r == '_' || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || r >= utf8.RuneSelf
 }
 
 func isWhitespace(r rune) bool {
