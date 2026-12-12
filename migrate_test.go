@@ -285,6 +285,11 @@ func TestParseMigration(t *testing.T) {
 	END;
 	`,
 			wantUp: []string{"CREATE TRIGGER t_touch AFTER UPDATE ON t BEGIN UPDATE t SET touched = 1 WHERE id = NEW.id; END"},
+		}, {
+			name:     "byte order mark before the first directive",
+			input:    "\ufeff-- +migrate Up\r\nCREATE TABLE t (id int);\r\n-- +migrate Down\r\nDROP TABLE t;\r\n",
+			wantUp:   []string{"CREATE TABLE t (id int)"},
+			wantDown: []string{"DROP TABLE t"},
 		},
 	}
 

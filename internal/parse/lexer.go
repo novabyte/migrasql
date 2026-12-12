@@ -118,21 +118,28 @@ func (t Token) String() string {
 
 // Lexer represents the current cursor in the scanner.
 type Lexer struct {
-	input  string
-	line   int
-	pos    int
-	start  int
-	gap    Gap
-	tokens chan Token
+	input     string
+	line      int
+	pos       int
+	start     int
+	startLine int // the line of start
+	gap       Gap
+	tokens    chan Token
 }
 
-// NewLexer constructs a Lexer and starts the goroutine scanner.
+// byteOrderMark is the UTF-8 encoding of U+FEFF, which some editors write at
+// the start of a file.
+const byteOrderMark = "\ufeff"
+
+// NewLexer constructs a Lexer and starts the goroutine scanner. A byte order
+// mark at the start of input is skipped.
 // The tokens channel should be drained, or call NextToken until the EOF token.
 func NewLexer(input string) *Lexer {
 	lexer := &Lexer{
-		input:  input,
-		line:   1,
-		tokens: make(chan Token, 16),
+		input:     strings.TrimPrefix(input, byteOrderMark),
+		line:      1,
+		startLine: 1,
+		tokens:    make(chan Token, 16),
 	}
 	go lexer.run()
 	return lexer
@@ -175,8 +182,11 @@ func (l *Lexer) widenGap(g Gap) {
 	}
 }
 
+// whitespace widens the gap for a whitespace character. A carriage return
+// counts as a newline, as in Postgres, so string constants separated by one
+// stay concatenated.
 func (l *Lexer) whitespace(r rune) {
-	if r == '\n' {
+	if r == '\n' || r == '\r' {
 		l.widenGap(GapNewline)
 	} else {
 		l.widenGap(GapSpace)
@@ -268,11 +278,13 @@ func lexInitial(l *Lexer) stateFn {
 	}
 }
 
+// lexLineComment reads a comment up to the end of its line. A carriage return
+// ends it too, as in Postgres, so files with old Mac line endings work.
 func lexLineComment(introducer int) stateFn {
 	return func(l *Lexer) stateFn {
 		for {
 			r := l.peek()
-			if r == '\n' || r == eof {
+			if r == '\n' || r == '\r' || r == eof {
 				break
 			}
 			l.next()
@@ -287,7 +299,7 @@ func (l *Lexer) atLineStart() bool {
 		switch l.input[i] {
 		case '\n':
 			return true
-		case ' ', '\t', '\r':
+		case ' ', '\t', '\r', '\f', '\v':
 		default:
 			return false
 		}
@@ -468,5 +480,5 @@ func isIdentStart(r rune) bool {
 }
 
 func isWhitespace(r rune) bool {
-	return r == ' ' || r == '\t' || r == '\r' || r == '\n'
+	return r == ' ' || r == '\t' || r == '\r' || r == '\n' || r == '\f' || r == '\v'
 }

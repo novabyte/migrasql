@@ -501,3 +501,61 @@ func TestNonASCIIIdent(t *testing.T) {
 		})
 	}
 }
+
+func TestByteOrderMark(t *testing.T) {
+	tokens := lex("\ufeff-- +migrate Up\nSELECT \ufeff")
+	want := []Token{
+		{Line: 1, Type: Comment, Val: " +migrate Up"},
+		{Line: 2, Type: Select, Val: "SELECT", Gap: GapNewline},
+		{Line: 2, Type: Ident, Val: "\ufeff", Gap: GapSpace},
+		{Line: 2, Type: EOF},
+	}
+	if len(tokens) != len(want) {
+		t.Fatalf("got %v, want %v", tokens, want)
+	}
+	for i := range want {
+		if tokens[i] != want[i] {
+			t.Errorf("token %d: got %s gap %d, want %s gap %d", i, tokens[i], tokens[i].Gap, want[i], want[i].Gap)
+		}
+	}
+}
+
+func TestWhitespace(t *testing.T) {
+	cases := []struct {
+		input string
+		gap   Gap
+	}{
+		{"a b", GapSpace},
+		{"a\tb", GapSpace},
+		{"a\fb", GapSpace},
+		{"a\vb", GapSpace},
+		{"a\nb", GapNewline},
+		{"a\r\nb", GapNewline},
+		{"a\rb", GapNewline},
+	}
+	for _, tt := range cases {
+		tokens := lex(tt.input)
+		if len(tokens) != 3 || tokens[0].Val != "a" || tokens[1].Val != "b" || tokens[2].Type != EOF {
+			t.Errorf("lex(%q): got %v, want a, b and EOF", tt.input, tokens)
+			continue
+		}
+		if tokens[1].Gap != tt.gap {
+			t.Errorf("lex(%q): got gap %d, want %d", tt.input, tokens[1].Gap, tt.gap)
+		}
+	}
+}
+
+func TestLineCommentEnds(t *testing.T) {
+	cases := map[string]string{
+		"-- c\nSELECT":   " c",
+		"-- c\r\nSELECT": " c",
+		"-- c\rSELECT":   " c",
+		"# c\rSELECT":    " c",
+	}
+	for input, want := range cases {
+		tokens := lex(input)
+		if len(tokens) != 3 || tokens[0].Type != Comment || tokens[0].Val != want || tokens[1].Type != Select {
+			t.Errorf("lex(%q): got %v, want comment %q then SELECT", input, tokens, want)
+		}
+	}
+}

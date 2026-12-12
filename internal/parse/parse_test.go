@@ -532,6 +532,21 @@ func TestParseStatements(t *testing.T) {
 				SELECT 1;
 			`,
 			wants: []Kind{KindCreate, KindSelect},
+		}, {
+			name:       "byte order mark",
+			input:      "\ufeff-- +migrate Up\nCREATE TABLE t (a int);",
+			wants:      []Kind{KindCreate},
+			wantBodies: []string{"CREATE TABLE t (a int)"},
+		}, {
+			name:       "form feed and vertical tab are whitespace",
+			input:      "SELECT 1;\n\f\n-- +migrate Down\nSELECT\v2;",
+			wants:      []Kind{KindSelect, KindSelect},
+			wantBodies: []string{"SELECT 1", "SELECT 2"},
+		}, {
+			name:       "carriage return line endings",
+			input:      "-- +migrate Up\rSELECT 1; -- one\rSELECT 'a'\r'b';\r",
+			wants:      []Kind{KindSelect, KindSelect},
+			wantBodies: []string{"SELECT 1", "SELECT 'a'\n'b'"},
 		},
 	}
 	for _, tt := range cases {
@@ -714,6 +729,10 @@ func TestStatementBody(t *testing.T) {
 			name:  "dollar inside identifier",
 			input: "SELECT a$b$, x$1 FROM t WHERE y = $1;",
 			want:  "SELECT a$b$, x$1 FROM t WHERE y = $1",
+		}, {
+			name:  "string constants separated by a carriage return stay concatenated",
+			input: "SELECT 'foo'\r'bar';",
+			want:  "SELECT 'foo'\n'bar'",
 		}, {
 			name:  "non-ascii names are kept",
 			input: "CREATE TABLE café (naïve text, 名前 text);",
