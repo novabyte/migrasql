@@ -269,6 +269,11 @@ func lexInitial(l *Lexer) stateFn {
 				return lexDollarString(delim)
 			}
 			l.emit(OtherChar, l.current())
+		case r == '\\' && l.atLineStart():
+			if command := psqlCommand(l.input[l.pos:]); command != "" {
+				return l.errorf("psql meta-command \\%s on line %d is not supported, migrations are sent to the database as SQL", command, l.startLine)
+			}
+			l.emit(OtherChar, l.current())
 		case isIdentStart(r):
 			l.backup()
 			return lexIdentOrKeyword
@@ -311,6 +316,22 @@ func (l *Lexer) atLineStart() bool {
 
 func isHashCommentFollower(r rune) bool {
 	return r == eof || isWhitespace(r)
+}
+
+// psqlCommand returns the name of the psql meta-command, such as "set" or
+// "connect", at the start of text, which follows a '\' at the start of a
+// line, or "" if there is none. psql runs these itself rather than sending
+// them to the server, so they are not SQL. MySQL's \N, an old spelling of
+// NULL, is not a command.
+func psqlCommand(text string) string {
+	end := 0
+	for end < len(text) && ('a' <= text[end] && text[end] <= 'z' || 'A' <= text[end] && text[end] <= 'Z') {
+		end++
+	}
+	if command := text[:end]; command != "N" {
+		return command
+	}
+	return ""
 }
 
 func lexBlockComment(l *Lexer) stateFn {

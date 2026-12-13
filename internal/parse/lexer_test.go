@@ -560,6 +560,38 @@ func TestLineCommentEnds(t *testing.T) {
 	}
 }
 
+func TestPsqlCommand(t *testing.T) {
+	errors := map[string]string{
+		"\\set ON_ERROR_STOP on\nSELECT 1;": "psql meta-command \\set on line 1 is not supported, migrations are sent to the database as SQL",
+		"SELECT 1;\n  \\connect db":         "psql meta-command \\connect on line 2 is not supported, migrations are sent to the database as SQL",
+		"SELECT 1;\n\\c db":                 "psql meta-command \\c on line 2 is not supported, migrations are sent to the database as SQL",
+		"-- x\n\\gexec":                     "psql meta-command \\gexec on line 2 is not supported, migrations are sent to the database as SQL",
+	}
+	for input, want := range errors {
+		tokens := lex(input)
+		last := tokens[len(tokens)-1]
+		if last.Type != Error || last.Val != want {
+			t.Errorf("lex(%q): last token %s, want Error %q", input, last, want)
+		}
+	}
+
+	notCommands := []string{
+		"SELECT 1 \\set",
+		"INSERT INTO t VALUES (1,\n\\N)",
+		"\\. done",
+		"\\\\",
+		"SELECT '\n\\set'",
+		"/*\n\\set */",
+	}
+	for _, input := range notCommands {
+		for _, token := range lex(input) {
+			if token.Type == Error {
+				t.Errorf("lex(%q): got %s, want no error", input, token)
+			}
+		}
+	}
+}
+
 func TestUnclosedLine(t *testing.T) {
 	cases := map[string]string{
 		"SELECT\n'abc\n\n":         "unclosed string starting on line 2",

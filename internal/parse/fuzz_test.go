@@ -39,6 +39,7 @@ func FuzzParse(f *testing.F) {
 		"# +migrate Up\n# it's a comment\nSELECT data\n#>> '{a}' FROM t;\nSELECT 'a'\n'b';",
 		"COPY t FROM '/tmp/x'; COPY t TO STDOUT;",
 		"SELECT 1;# x\n",
+		"\ufeff-- +migrate Up\r\nSELECT 'a'\r'b';\f\vSELECT été, $é$;$é$, [end] FROM t;\n\\N",
 	}
 	for _, seed := range seeds {
 		f.Add(seed)
@@ -76,7 +77,9 @@ func FuzzParse(f *testing.F) {
 				}
 			}
 
-			if strings.HasPrefix(body, "#") {
+			// Like '#', a leading byte order mark and a '\' which starts a
+			// line are only special at the start of the input.
+			if strings.HasPrefix(body, "#") || strings.HasPrefix(body, "\\") || strings.HasPrefix(body, byteOrderMark) {
 				continue
 			}
 			again, err := Parse(body + ";")

@@ -547,6 +547,11 @@ func TestParseStatements(t *testing.T) {
 			input:      "-- +migrate Up\rSELECT 1; -- one\rSELECT 'a'\r'b';\r",
 			wants:      []Kind{KindSelect, KindSelect},
 			wantBodies: []string{"SELECT 1", "SELECT 'a'\n'b'"},
+		}, {
+			name:       "mysql null escape at the start of a line",
+			input:      "INSERT INTO t VALUES (1,\n\\N);",
+			wants:      []Kind{KindInsert},
+			wantBodies: []string{"INSERT INTO t VALUES (1, \\N)"},
 		},
 	}
 	for _, tt := range cases {
@@ -613,6 +618,10 @@ func TestParseErrors(t *testing.T) {
 			name:  "unclosed block comment",
 			input: "SELECT 1;\n/* note\nSELECT 2;\n",
 			want:  "parse: unclosed block comment starting on line 2",
+		}, {
+			name:  "psql meta-command",
+			input: "-- +migrate Up\n\\set ON_ERROR_STOP on\nCREATE TABLE t (a int);\n",
+			want:  "parse: psql meta-command \\set on line 2 is not supported, migrations are sent to the database as SQL",
 		},
 	}
 	for _, tt := range cases {
