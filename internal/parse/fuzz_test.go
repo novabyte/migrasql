@@ -39,6 +39,7 @@ func FuzzParse(f *testing.F) {
 		"# +migrate Up\n# it's a comment\nSELECT data\n#>> '{a}' FROM t;\nSELECT 'a'\n'b';",
 		"COPY t FROM '/tmp/x'; COPY t TO STDOUT;",
 		"SELECT 1;# x\n",
+		"BEGIN NOT ATOMIC FOR i IN 1..3 DO SELECT CASE WHEN i THEN 1 END FOR UPDATE; END FOR; SET @end = 1; END;",
 		"\ufeff-- +migrate Up\r\nSELECT 'a'\r'b';\f\vSELECT été, $é$;$é$, [end] FROM t;\n\\N",
 	}
 	for _, seed := range seeds {

@@ -526,12 +526,87 @@ func TestParseStatements(t *testing.T) {
 			wants:      []Kind{KindSelect, KindSelect},
 			wantBodies: []string{"SELECT a$b$ FROM t", "SELECT $$a$$"},
 		}, {
+			name: "case inside an array subscript",
+			input: `
+				CREATE FUNCTION f() RETURNS int LANGUAGE sql
+				BEGIN ATOMIC
+					SELECT (ARRAY[1, 2])[CASE WHEN true THEN 1 END];
+				END;
+				SELECT 1;
+			`,
+			wants: []Kind{KindCreate, KindSelect},
+		}, {
+			name: "mariadb for loop",
+			input: `
+				CREATE PROCEDURE p()
+				BEGIN
+					FOR i IN 1..10 DO
+						INSERT INTO t VALUES (i);
+					END FOR;
+					lbl: FOR j IN 1..2 DO SELECT j; END FOR lbl;
+					SELECT 1;
+				END;
+				SELECT 2;
+			`,
+			wants: []Kind{KindCreate, KindSelect},
+		}, {
+			name: "case before a locking clause",
+			input: `
+				CREATE PROCEDURE p()
+				BEGIN
+					SELECT id INTO v FROM t WHERE s = CASE WHEN x THEN 'a' ELSE 'b' END FOR UPDATE;
+					SELECT id INTO v FROM t WHERE s = CASE WHEN x THEN 'a' END FOR SHARE;
+				END;
+				CREATE FUNCTION f() RETURNS int LANGUAGE sql
+				BEGIN ATOMIC
+					SELECT 1 FROM t WHERE s = CASE WHEN true THEN 'a' END FOR NO KEY UPDATE;
+					SELECT 1 FROM t WHERE s = CASE WHEN true THEN 'a' END FOR KEY SHARE;
+				END;
+				SELECT 1;
+			`,
+			wants: []Kind{KindCreate, KindCreate, KindSelect},
+		}, {
+			name: "names after @ or inside [] are not keywords",
+			input: `
+				CREATE PROCEDURE p()
+				BEGIN
+					SET @end = NOW();
+					SET @begin = NOW(), @case = 1;
+					SELECT 1;
+				END;
+				CREATE TRIGGER tr AFTER INSERT ON t
+				BEGIN
+					UPDATE periods SET [end] = 1, [begin] = 2, [case] = 3 WHERE id = NEW.id;
+				END;
+				SELECT 1;
+			`,
+			wants: []Kind{KindCreate, KindCreate, KindSelect},
+		}, {
 			name: "non-ascii names are not keywords",
 			input: `
 				CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET éend = 1, beginé = 2; END;
 				SELECT 1;
 			`,
 			wants: []Kind{KindCreate, KindSelect},
+		}, {
+			name: "mariadb begin not atomic",
+			input: `
+				BEGIN NOT ATOMIC
+					DECLARE x INT;
+					IF x IS NULL THEN SET x = 1; END IF;
+					BEGIN SELECT x; END;
+				END;
+				begin not atomic select 1; end;
+				BEGIN READ ONLY, NOT DEFERRABLE;
+				COMMIT;
+			`,
+			wants: []Kind{KindUnknown, KindUnknown, KindUnknown, KindUnknown},
+			wantBodies: []string{
+				"BEGIN NOT ATOMIC DECLARE x INT; IF x IS NULL THEN SET x = 1; END IF; BEGIN SELECT x; END; END",
+				"begin not atomic select 1; end",
+				"BEGIN READ ONLY, NOT DEFERRABLE",
+				"COMMIT",
+			},
 		}, {
 			name:       "byte order mark",
 			input:      "\ufeff-- +migrate Up\nCREATE TABLE t (a int);",
@@ -622,6 +697,10 @@ func TestParseErrors(t *testing.T) {
 			name:  "psql meta-command",
 			input: "-- +migrate Up\n\\set ON_ERROR_STOP on\nCREATE TABLE t (a int);\n",
 			want:  "parse: psql meta-command \\set on line 2 is not supported, migrations are sent to the database as SQL",
+		}, {
+			name:  "unclosed begin not atomic",
+			input: "SELECT 1;\nBEGIN NOT ATOMIC\n  SELECT 2;\n",
+			want:  "parse: unclosed BEGIN or CASE block starting on line 2",
 		},
 	}
 	for _, tt := range cases {

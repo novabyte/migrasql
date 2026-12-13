@@ -232,6 +232,12 @@ func Parse(input string) ([]Statement, error) {
 	}
 }
 
+// isChar reports whether t is the single character ch outside any string,
+// quoted identifier or comment.
+func isChar(t Token, ch string) bool {
+	return t.Type == OtherChar && t.Val == ch
+}
+
 // blockTracker follows the BEGIN ... END and CASE ... END blocks of a routine
 // body, so the ';' tokens inside it don't end the statement. Whether the
 // statement is a routine is decided at its first ';' (or the end of input),
@@ -261,13 +267,21 @@ func (b *blockTracker) open(tokens []Token) (int, bool) {
 		case "BEGIN", "CASE":
 			b.opens = append(b.opens, tokens[i].Line)
 		case "END":
-			// IF, LOOP, WHILE and REPEAT don't open a block, because MySQL
-			// also has an IF() function, so their END must not close one.
+			// IF, LOOP, WHILE, REPEAT and MariaDB's FOR don't open a block,
+			// because MySQL also has an IF() function, so their END must not
+			// close one.
 			if j := nextSignificant(tokens, i+1); j >= 0 {
 				switch keyword(tokens, j) {
 				case "IF", "LOOP", "WHILE", "REPEAT":
 					b.scanned = j + 1
 					continue
+				case "FOR":
+					// END FOR UPDATE ends a CASE expression before a
+					// locking clause.
+					if !lockingClause(tokens, j+1) {
+						b.scanned = j + 1
+						continue
+					}
 				case "CASE":
 					b.scanned = j + 1
 				}
@@ -283,16 +297,37 @@ func (b *blockTracker) open(tokens []Token) (int, bool) {
 	return b.opens[len(b.opens)-1], true
 }
 
+// lockingClause reports whether the tokens from i continue a FOR as a row
+// locking clause: FOR UPDATE, FOR SHARE, FOR NO KEY UPDATE or FOR KEY SHARE.
+func lockingClause(tokens []Token, i int) bool {
+	i = nextSignificant(tokens, i)
+	if i < 0 {
+		return false
+	}
+	if tokens[i].Type == Update {
+		return true
+	}
+	switch keyword(tokens, i) {
+	case "SHARE", "NO", "KEY":
+		return true
+	}
+	return false
+}
+
 // keyword returns the upper case word of tokens[i] if it is an Ident which
-// can be a keyword, or "" otherwise. A word directly after "." or a backtick is
-// a name, as in NEW.end or `end`.
+// can be a keyword, or "" otherwise. A word directly after ".", a backtick or
+// "@" is a name, as in NEW.end, `end` or the MySQL variable @end, and so is a
+// word directly between "[" and "]", as in the SQLite name [end].
 func keyword(tokens []Token, i int) string {
 	t := tokens[i]
 	if t.Type != Ident {
 		return ""
 	}
 	if t.Gap == GapNone && i > 0 {
-		if prev := tokens[i-1]; prev.Type == OtherChar && (prev.Val == "." || prev.Val == "`") {
+		switch prev := tokens[i-1]; {
+		case isChar(prev, "."), isChar(prev, "`"), isChar(prev, "@"):
+			return ""
+		case isChar(prev, "[") && i+1 < len(tokens) && tokens[i+1].Gap == GapNone && isChar(tokens[i+1], "]"):
 			return ""
 		}
 	}
@@ -310,10 +345,22 @@ func nextSignificant(tokens []Token, i int) int {
 
 // routineBody reports whether tokens start a CREATE statement for a TRIGGER,
 // PROCEDURE, FUNCTION or EVENT, and if so the index of the token after that
-// object type.
+// object type. A MariaDB anonymous block, BEGIN NOT ATOMIC ... END, is a
+// routine body too, starting at its BEGIN; Postgres has no NOT ATOMIC
+// transaction mode, so its BEGIN statements are not mistaken for one.
 func routineBody(tokens []Token) (int, bool) {
 	c := cursor{tokens: tokens}
-	if t, ok := c.next(); !ok || t.Type != Create {
+	t, ok := c.next()
+	switch {
+	case !ok:
+		return 0, false
+	case t.Type == Ident && strings.EqualFold(t.Val, "BEGIN"):
+		begin := c.pos - 1
+		if c.word("NOT") && c.word("ATOMIC") {
+			return begin, true
+		}
+		return 0, false
+	case t.Type != Create:
 		return 0, false
 	}
 	for {

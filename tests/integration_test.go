@@ -114,6 +114,9 @@ func sqliteEngine() engine {
 			if got := queryString(t, db, "SELECT note FROM widget_log WHERE widget_id = 2"); got != "added; later" {
 				t.Errorf("trigger note = %q", got)
 			}
+			if got := queryString(t, db, "SELECT [end] FROM widget_log WHERE widget_id = 2"); got != "done!" {
+				t.Errorf("trigger [end] = %q", got)
+			}
 			if got := queryString(t, db, "SELECT CAST(size AS TEXT) FROM widgets WHERE id = 2"); got != "0" {
 				t.Errorf("size = %q", got)
 			}
