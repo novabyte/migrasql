@@ -178,6 +178,12 @@ func postgresEngine(raw string) engine {
 			if got := queryString(t, db, "SELECT widget_count()::text || ' ' || widget_label(2)"); got != "3 many" {
 				t.Errorf("functions = %q", got)
 			}
+			if got := queryString(t, db, "SELECT widget_between(1, 2)::text"); got != "2" {
+				t.Errorf("widget_between = %q", got)
+			}
+			if got := queryString(t, db, "SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'widget_names_insert'"); strings.Count(got, "INSERT INTO") != 2 {
+				t.Errorf("rule = %q, want two INSERT actions", got)
+			}
 			if got := queryString(t, db, "SELECT indisvalid::text FROM pg_index WHERE indexrelid = 'widgets_name_idx'::regclass"); got != "true" {
 				t.Errorf("index valid = %q", got)
 			}

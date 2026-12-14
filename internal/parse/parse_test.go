@@ -526,6 +526,39 @@ func TestParseStatements(t *testing.T) {
 			wants:      []Kind{KindSelect, KindSelect},
 			wantBodies: []string{"SELECT a$b$ FROM t", "SELECT $$a$$"},
 		}, {
+			name: "postgres rule with several actions",
+			input: `
+				CREATE RULE r AS ON INSERT TO v DO INSTEAD (
+					INSERT INTO a VALUES (NEW.x);
+					INSERT INTO b VALUES (NEW.y)
+				);
+				CREATE RULE n AS ON UPDATE TO v DO ALSO (NOTIFY v; SELECT 1);
+				SELECT 1;
+			`,
+			wants: []Kind{KindCreate, KindCreate, KindSelect},
+			wantBodies: []string{
+				"CREATE RULE r AS ON INSERT TO v DO INSTEAD ( INSERT INTO a VALUES (NEW.x); INSERT INTO b VALUES (NEW.y) )",
+				"CREATE RULE n AS ON UPDATE TO v DO ALSO (NOTIFY v; SELECT 1)",
+				"SELECT 1",
+			},
+		}, {
+			name:       "unmatched close parenthesis is ignored",
+			input:      "SELECT 1); SELECT (2);",
+			wants:      []Kind{KindSelect, KindSelect},
+			wantBodies: []string{"SELECT 1)", "SELECT (2)"},
+		}, {
+			name: "begin as a parameter or column name",
+			input: `
+				CREATE FUNCTION overlaps(begin timestamptz, finish timestamptz) RETURNS boolean AS $$ SELECT true $$ LANGUAGE sql;
+				CREATE PROCEDURE p(begin int, "end" int) LANGUAGE sql AS $$ SELECT 1 $$;
+				CREATE FUNCTION spans() RETURNS TABLE (begin date, stop date) LANGUAGE sql
+				BEGIN ATOMIC
+					SELECT current_date, (CASE WHEN true THEN current_date END);
+				END;
+				SELECT 1;
+			`,
+			wants: []Kind{KindCreate, KindCreate, KindCreate, KindSelect},
+		}, {
 			name: "case inside an array subscript",
 			input: `
 				CREATE FUNCTION f() RETURNS int LANGUAGE sql
@@ -682,6 +715,18 @@ func TestParseErrors(t *testing.T) {
 			input: "SELECT 1;\nCOPY t FROM STDIN;\n1\tfoo\n\\.\n",
 			want:  "parse: COPY ... FROM STDIN on line 2 is not supported, its data rows are not SQL",
 		}, {
+			name:  "unclosed parenthesis",
+			input: "SELECT 1;\nCREATE TABLE t (\n  a int;\n-- +migrate Down\nDROP TABLE t;\n",
+			want:  "parse: unclosed parenthesis starting on line 2",
+		}, {
+			name:  "unclosed innermost parenthesis",
+			input: "INSERT INTO t VALUES ((1, 2);\nSELECT (3);\n",
+			want:  "parse: unclosed parenthesis starting on line 1",
+		}, {
+			name:  "unclosed parenthesis inside a routine body",
+			input: "CREATE TRIGGER t AFTER INSERT ON x\nBEGIN\n  UPDATE y SET a = (1;\nEND;\n",
+			want:  "parse: unclosed parenthesis starting on line 3",
+		}, {
 			name:  "unclosed string",
 			input: "SELECT 1;\nSELECT 'abc;\nSELECT 2;\n",
 			want:  "parse: unclosed string starting on line 2",
@@ -829,6 +874,10 @@ func TestStatementBody(t *testing.T) {
 			name:  "dollar inside identifier",
 			input: "SELECT a$b$, x$1 FROM t WHERE y = $1;",
 			want:  "SELECT a$b$, x$1 FROM t WHERE y = $1",
+		}, {
+			name:  "semicolons inside parentheses are kept",
+			input: "CREATE RULE r AS ON DELETE TO v DO INSTEAD (\n  DELETE FROM a WHERE id = OLD.id;\n  DELETE FROM b WHERE id = OLD.id\n);",
+			want:  "CREATE RULE r AS ON DELETE TO v DO INSTEAD ( DELETE FROM a WHERE id = OLD.id; DELETE FROM b WHERE id = OLD.id )",
 		}, {
 			name:  "string constants separated by a carriage return stay concatenated",
 			input: "SELECT 'foo'\r'bar';",

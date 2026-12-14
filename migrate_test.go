@@ -290,6 +290,10 @@ func TestParseMigration(t *testing.T) {
 			input:    "\ufeff-- +migrate Up\r\nCREATE TABLE t (id int);\r\n-- +migrate Down\r\nDROP TABLE t;\r\n",
 			wantUp:   []string{"CREATE TABLE t (id int)"},
 			wantDown: []string{"DROP TABLE t"},
+		}, {
+			name:    "unclosed parenthesis is reported before a later directive",
+			input:   "-- +migrate Up\nCREATE TABLE t (id int;\n-- +migrate Down\nDROP TABLE t;\n",
+			wantErr: true,
 		},
 	}
 

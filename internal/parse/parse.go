@@ -156,10 +156,12 @@ func (s *Statement) String() string {
 // any comment lines which immediately precede them in source order. Comments
 // which precede a statement are validated as migration directives.
 //
-// Statements are split on ';', except inside the BEGIN ... END and CASE ...
-// END blocks of a routine body (CREATE TRIGGER, PROCEDURE, FUNCTION or EVENT),
-// where the inner ';' tokens stay part of the statement. COPY ... FROM STDIN is
-// an error because the data rows which follow it are not SQL.
+// Statements are split on ';', except inside parentheses, as psql does, and
+// inside the BEGIN ... END and CASE ... END blocks of a routine body (CREATE
+// TRIGGER, PROCEDURE, FUNCTION or EVENT, or a MariaDB BEGIN NOT ATOMIC
+// block), where the inner ';' tokens stay part of the statement. COPY ... FROM
+// STDIN is an error because the data rows which follow it are not SQL, and so
+// is a psql meta-command such as \set at the start of a line.
 func Parse(input string) ([]Statement, error) {
 	lexer := NewLexer(input)
 	defer func() {
@@ -171,6 +173,7 @@ func Parse(input string) ([]Statement, error) {
 	var (
 		comments []Token // only comments before the first token; later comments are carried in tokens
 		tokens   []Token
+		parens   []int // line of each open '(', innermost last
 		blocks   blockTracker
 	)
 	flush := func() error {
@@ -185,7 +188,7 @@ func Parse(input string) ([]Statement, error) {
 			}
 		}
 		statements = append(statements, Statement{Kind: kind, Comments: comments, Tokens: tokens})
-		comments, tokens, blocks = nil, nil, blockTracker{}
+		comments, tokens, parens, blocks = nil, nil, nil, blockTracker{}
 		return nil
 	}
 
@@ -194,6 +197,9 @@ func Parse(input string) ([]Statement, error) {
 		switch t.Type {
 		case EOF:
 			if len(tokens) > 0 {
+				if len(parens) > 0 {
+					return statements, fmt.Errorf("parse: unclosed parenthesis starting on line %d", parens[len(parens)-1])
+				}
 				if line, open := blocks.open(tokens); open {
 					return statements, fmt.Errorf("parse: unclosed BEGIN or CASE block starting on line %d", line)
 				}
@@ -219,6 +225,10 @@ func Parse(input string) ([]Statement, error) {
 			if len(tokens) == 0 {
 				return statements, fmt.Errorf("parse: unexpected ';' on line %d", t.Line)
 			}
+			if len(parens) > 0 {
+				tokens = append(tokens, t)
+				continue
+			}
 			if _, open := blocks.open(tokens); open {
 				tokens = append(tokens, t)
 				continue
@@ -227,6 +237,12 @@ func Parse(input string) ([]Statement, error) {
 				return statements, err
 			}
 		default:
+			switch {
+			case isChar(t, "("):
+				parens = append(parens, t.Line)
+			case isChar(t, ")") && len(parens) > 0:
+				parens = parens[:len(parens)-1]
+			}
 			tokens = append(tokens, t)
 		}
 	}
@@ -241,11 +257,13 @@ func isChar(t Token, ch string) bool {
 // blockTracker follows the BEGIN ... END and CASE ... END blocks of a routine
 // body, so the ';' tokens inside it don't end the statement. Whether the
 // statement is a routine is decided at its first ';' (or the end of input),
-// because the routine's object type always comes before its body.
+// because the routine's object type always comes before its body. Words inside
+// parentheses are not counted, so a parameter or column named begin is a name.
 type blockTracker struct {
 	decided bool
 	routine bool
 	scanned int   // tokens before this index have been counted
+	depth   int   // parentheses open before index scanned
 	opens   []int // line of each open block, innermost last
 }
 
@@ -263,6 +281,16 @@ func (b *blockTracker) open(tokens []Token) (int, bool) {
 	for b.scanned < len(tokens) {
 		i := b.scanned
 		b.scanned++
+		switch {
+		case isChar(tokens[i], "("):
+			b.depth++
+			continue
+		case isChar(tokens[i], ")") && b.depth > 0:
+			b.depth--
+			continue
+		case b.depth > 0:
+			continue
+		}
 		switch keyword(tokens, i) {
 		case "BEGIN", "CASE":
 			b.opens = append(b.opens, tokens[i].Line)
