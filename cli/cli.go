@@ -768,20 +768,6 @@ func (r *runner) newCommand(*flag.FlagSet) func(context.Context, []string) error
 	}
 }
 
-// noTransactionStatements match statements which PostgreSQL refuses to run
-// inside a transaction block. Statements are compacted, so words are separated
-// by single spaces.
-var noTransactionStatements = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)^CREATE (UNIQUE )?INDEX CONCURRENTLY\b`),
-	regexp.MustCompile(`(?i)^DROP INDEX CONCURRENTLY\b`),
-	regexp.MustCompile(`(?i)^REINDEX\b.*\bCONCURRENTLY\b`),
-	regexp.MustCompile(`(?i)^(CREATE|DROP) DATABASE\b`),
-	regexp.MustCompile(`(?i)^(CREATE|DROP) TABLESPACE\b`),
-	regexp.MustCompile(`(?i)^(CREATE|DROP) SUBSCRIPTION\b`),
-	regexp.MustCompile(`(?i)^ALTER SYSTEM\b`),
-	regexp.MustCompile(`(?i)^VACUUM\b`),
-}
-
 func (r *runner) validateCommand(*flag.FlagSet) func(context.Context, []string) error {
 	return func(_ context.Context, args []string) error {
 		if err := noArgs(args); err != nil {
@@ -796,46 +782,20 @@ func (r *runner) validateCommand(*flag.FlagSet) func(context.Context, []string) 
 		if e == engineUnknown {
 			e = engineOfDriver(r.cfg.driver)
 		}
-		checkPostgres := e == engineUnknown || e == enginePostgres
-		warnings := 0
-		if checkPostgres {
-			for _, migration := range migrations {
-				warnings += r.warnTransactional(migration, migrasql.Up, migration.UpStatements, migration.NoTransactionUp)
-				warnings += r.warnTransactional(migration, migrasql.Down, migration.DownStatements, migration.NoTransactionDown)
-			}
+		var warnings []migrasql.Warning
+		if e == engineUnknown || e == enginePostgres {
+			warnings = migrasql.CheckPostgres(migrations)
+		}
+		for _, warning := range warnings {
+			fmt.Fprintf(r.stderr, "warning: %s: %s\n", warning, abbreviate(warning.SQL))
 		}
 		fmt.Fprintf(r.stdout, "%d migrations are valid", len(migrations))
-		if warnings > 0 {
-			fmt.Fprintf(r.stdout, ", with %d warnings", warnings)
+		if len(warnings) > 0 {
+			fmt.Fprintf(r.stdout, ", with %d warnings", len(warnings))
 		}
 		fmt.Fprintln(r.stdout)
 		return nil
 	}
-}
-
-func (r *runner) warnTransactional(migration *migrasql.Migration, direction migrasql.MigrationDirection, statements []string, noTransaction bool) int {
-	if noTransaction {
-		return 0
-	}
-	warnings := 0
-	for i, statement := range statements {
-		for _, pattern := range noTransactionStatements {
-			if pattern.MatchString(statement) {
-				fmt.Fprintf(r.stderr, "warning: %s %s statement %d cannot run in a transaction on PostgreSQL, add notransaction to its +migrate %s directive: %s\n",
-					migration.ID, direction, i+1, directiveName(direction), abbreviate(statement))
-				warnings++
-				break
-			}
-		}
-	}
-	return warnings
-}
-
-func directiveName(direction migrasql.MigrationDirection) string {
-	if direction == migrasql.Down {
-		return "Down"
-	}
-	return "Up"
 }
 
 func abbreviate(statement string) string {
