@@ -130,6 +130,11 @@ func postgresNoTransactionCommand(statement string) string {
 		case at(1, "TABLESPACE"):
 			return "CREATE TABLESPACE"
 		case at(1, "SUBSCRIPTION"):
+			// Only creating a replication slot is refused, which
+			// connect = false also turns off.
+			if optionFalse(all, "CREATE_SLOT") || optionFalse(all, "CONNECT") {
+				return ""
+			}
 			return "CREATE SUBSCRIPTION"
 		}
 	case "DROP":
@@ -147,6 +152,16 @@ func postgresNoTransactionCommand(statement string) string {
 		switch {
 		case at(1, "SYSTEM"):
 			return "ALTER SYSTEM"
+		case at(1, "DATABASE") && at(3, "SET", "TABLESPACE"):
+			return "ALTER DATABASE ... SET TABLESPACE"
+		case at(1, "TABLE"):
+			// ALTER TABLE [IF EXISTS] name DETACH PARTITION partition CONCURRENTLY,
+			// where the names may be schema qualified.
+			for i := 2; i+1 < len(top); i++ {
+				if at(i, "DETACH", "PARTITION") && slices.Contains(top[min(i+3, len(top)):], "CONCURRENTLY") {
+					return "ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY"
+				}
+			}
 		}
 	case "REINDEX":
 		// CONCURRENTLY may also be an option in parentheses:
@@ -157,8 +172,15 @@ func postgresNoTransactionCommand(statement string) string {
 				return "REINDEX CONCURRENTLY"
 			}
 		}
+		if len(top) > 1 && (top[1] == "SCHEMA" || top[1] == "DATABASE" || top[1] == "SYSTEM") {
+			return "REINDEX " + top[1]
+		}
 	case "VACUUM":
 		return "VACUUM"
+	case "CLUSTER":
+		if !slices.ContainsFunc(top[1:], func(word string) bool { return word != "VERBOSE" }) {
+			return "CLUSTER without a table name"
+		}
 	}
 	return ""
 }
@@ -194,6 +216,17 @@ func statementWords(statement string) (top, all []string) {
 			top = append(top, text)
 		}
 	}
+}
+
+// optionFalse reports whether words set the option name to false, as in
+// WITH (name = false).
+func optionFalse(words []string, name string) bool {
+	for i := 0; i+2 < len(words); i++ {
+		if words[i] == name && words[i+1] == "=" && isFalse(words[i+2]) {
+			return true
+		}
+	}
+	return false
 }
 
 // isFalse reports whether a word is a false boolean option value, which may
