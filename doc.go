@@ -25,6 +25,7 @@ a test.
 
 Package github.com/novabyte/migrasql/cli provides the same as a command line
 tool, and github.com/novabyte/migrasql/cmd/migrasql builds it with the pgx
-driver for PostgreSQL.
+driver for PostgreSQL. An application server can use package cli to run its
+embedded migrations as a "migrate" subcommand of its own, with its Migrator.
 */
 package migrasql

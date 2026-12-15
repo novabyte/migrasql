@@ -29,5 +29,11 @@ Main:
 
 Declare it as a tool of the module with "go get -tool ./cmd/migrate" and run
 it with "go tool migrate up".
+
+An application server can instead run its migrations as a subcommand of its
+own, such as "app migrate up", by passing Run the Migrator it already uses
+as Options.Migrator. Commands then use the application's database, without
+closing it, and its migrations, table, schema and lock, and the matching
+flags change those only when they are given. See the subcommand example.
 */
 package cli
