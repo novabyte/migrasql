@@ -15,6 +15,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -60,6 +61,11 @@ type Options struct {
 	// an embed.FS and migrasql.FSMigrationSource. The new command still
 	// writes files to -dir.
 	Source migrasql.MigrationSource
+	// Dir is the default of -dir: the directory which the new command
+	// writes to and, without a Source, the one migrations are read from.
+	// Empty means "migrations". Set it to the directory a program embeds,
+	// so new adds files where the program finds them.
+	Dir string
 	// Open, if set, opens the database instead of sql.Open. It receives
 	// the database/sql driver name and data source name chosen from the
 	// database URL and the -driver flag.
@@ -110,6 +116,7 @@ type config struct {
 type runner struct {
 	opts   Options
 	cfg    config
+	set    map[string]bool // flags given on the command line
 	name   string
 	stdout io.Writer
 	stderr io.Writer
@@ -156,10 +163,40 @@ func commands() []command {
 // Run runs the command line tool with args, which do not include the program
 // name, and returns the exit status.
 func Run(ctx context.Context, args []string, opts Options) int {
+	r := newRunner(opts)
+	inv, code := r.parse(args)
+	if inv == nil {
+		return code
+	}
+
+	if r.cfg.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, r.cfg.timeout)
+		defer cancel()
+	}
+	if err := inv.run(ctx, inv.fs.Args()); err != nil {
+		var usage *usageError
+		if errors.As(err, &usage) {
+			fmt.Fprintf(r.stderr, "%s %s: %v\n", r.name, inv.cmd.name, err)
+			inv.fs.Usage()
+			return ExitUsage
+		}
+		if r.cfg.logFormat == "json" {
+			r.jsonLogger(slog.LevelInfo).Error("command failed", "command", inv.cmd.name, "error", err.Error())
+		} else {
+			fmt.Fprintf(r.stderr, "%s %s: %v\n", r.name, inv.cmd.name, err)
+		}
+		return ExitError
+	}
+	return ExitOK
+}
+
+func newRunner(opts Options) *runner {
 	r := &runner{
 		opts:   opts,
-		cfg:    config{urlEnv: defaultURLEnv, dir: "migrations", lock: "auto", logFormat: "text"},
-		name:   opts.Name,
+		cfg:    config{urlEnv: defaultURLEnv, dir: cmp.Or(opts.Dir, "migrations"), lock: "auto", logFormat: "text"},
+		set:    make(map[string]bool),
+		name:   cmp.Or(opts.Name, "migrasql"),
 		stdout: opts.Stdout,
 		stderr: opts.Stderr,
 		getenv: opts.Getenv,
@@ -180,25 +217,39 @@ func Run(ctx context.Context, args []string, opts Options) int {
 	if r.now == nil {
 		r.now = time.Now
 	}
+	return r
+}
 
+// invocation is a command line which parsed, ready to run.
+type invocation struct {
+	cmd *command
+	fs  *flag.FlagSet
+	run func(ctx context.Context, args []string) error
+}
+
+// parse parses the command line and records which flags it gives. It returns
+// nil if there is nothing to run, for help or an invalid command line, with
+// the exit status.
+func (r *runner) parse(args []string) (*invocation, int) {
 	global := flag.NewFlagSet(r.name, flag.ContinueOnError)
 	global.SetOutput(r.stderr)
 	r.globalFlags(global)
 	global.Usage = func() { r.usage(global) }
 	if err := global.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return ExitOK
+			return nil, ExitOK
 		}
-		return ExitUsage
+		return nil, ExitUsage
 	}
+	global.Visit(func(f *flag.Flag) { r.set[f.Name] = true })
 	if global.NArg() == 0 {
 		r.usage(global)
-		return ExitUsage
+		return nil, ExitUsage
 	}
 
 	name, rest := global.Arg(0), global.Args()[1:]
 	if name == "help" {
-		return r.help(global, rest)
+		return nil, r.help(global, rest)
 	}
 	var cmd *command
 	for _, c := range commands() {
@@ -209,38 +260,19 @@ func Run(ctx context.Context, args []string, opts Options) int {
 	}
 	if cmd == nil {
 		fmt.Fprintf(r.stderr, "%s: unknown command %q, run \"%s help\" for a list\n", r.name, name, r.name)
-		return ExitUsage
+		return nil, ExitUsage
 	}
 
 	fs := r.commandFlags(*cmd)
 	run := cmd.setup(r, fs)
 	if err := fs.Parse(rest); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return ExitOK
+			return nil, ExitOK
 		}
-		return ExitUsage
+		return nil, ExitUsage
 	}
-
-	if r.cfg.timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, r.cfg.timeout)
-		defer cancel()
-	}
-	if err := run(ctx, fs.Args()); err != nil {
-		var usage *usageError
-		if errors.As(err, &usage) {
-			fmt.Fprintf(r.stderr, "%s %s: %v\n", r.name, cmd.name, err)
-			fs.Usage()
-			return ExitUsage
-		}
-		if r.cfg.logFormat == "json" {
-			r.jsonLogger(slog.LevelInfo).Error("command failed", "command", cmd.name, "error", err.Error())
-		} else {
-			fmt.Fprintf(r.stderr, "%s %s: %v\n", r.name, cmd.name, err)
-		}
-		return ExitError
-	}
-	return ExitOK
+	fs.Visit(func(f *flag.Flag) { r.set[f.Name] = true })
+	return &invocation{cmd: cmd, fs: fs, run: run}, ExitOK
 }
 
 // globalFlags registers the flags every command accepts. The defaults are the
