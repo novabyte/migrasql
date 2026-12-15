@@ -680,6 +680,83 @@ func TestMySQLLock(t *testing.T) {
 	})
 }
 
+func TestAutoLock(t *testing.T) {
+	versionRows := func(version string) *pgxmock.Rows {
+		return pgxmock.NewRows([]string{"version"}).AddRow(version)
+	}
+	noFunction := errors.New("no such function: version")
+
+	t.Run("postgres", func(t *testing.T) {
+		db, mock := newMock(t)
+		mock.ExpectQuery("SELECT version()").WillReturnRows(versionRows("PostgreSQL 17.2 on x86_64-pc-linux-gnu"))
+		expectPostgresLock(mock)
+		mock.ExpectQuery(probeHistory).WillReturnError(errNoTable)
+		expectPostgresUnlock(mock)
+
+		if _, err := migratorFor(db, migrasql.AutoLock, testMigrations()).Status(t.Context()); err != nil {
+			t.Fatalf("Status() error = %v", err)
+		}
+		finish(t, db, mock, false)
+	})
+
+	t.Run("mariadb", func(t *testing.T) {
+		db, mock := newMock(t)
+		mock.ExpectQuery("SELECT version()").WillReturnRows(versionRows("11.4.2-MariaDB-ubu2404"))
+		mock.ExpectQuery("SELECT DATABASE()").WillReturnRows(pgxmock.NewRows([]string{"DATABASE()"}).AddRow("app"))
+		mock.ExpectQuery("SELECT GET_LOCK(?, ?)").WithArgs(lockNameArg{}, 365*24*60*60).WillReturnRows(pgxmock.NewRows([]string{"GET_LOCK"}).AddRow(int64(1)))
+		mock.ExpectQuery(probeHistory).WillReturnError(errNoTable)
+		mock.ExpectQuery("SELECT RELEASE_LOCK(?)").WithArgs(lockNameArg{}).WillReturnRows(pgxmock.NewRows([]string{"RELEASE_LOCK"}).AddRow(int64(1)))
+
+		if _, err := migratorFor(db, migrasql.AutoLock, testMigrations()).Status(t.Context()); err != nil {
+			t.Fatalf("Status() error = %v", err)
+		}
+		finish(t, db, mock, false)
+	})
+
+	t.Run("sqlite has no lock", func(t *testing.T) {
+		db, mock := newMock(t)
+		mock.ExpectQuery("SELECT version()").WillReturnError(noFunction)
+		mock.ExpectQuery("SELECT sqlite_version()").WillReturnRows(pgxmock.NewRows([]string{"sqlite_version()"}).AddRow("3.46.0"))
+		mock.ExpectQuery(probeHistory).WillReturnError(errNoTable)
+
+		var events []string
+		migrator := migratorFor(db, migrasql.AutoLock, testMigrations())
+		migrator.OnEvent = func(event migrasql.Event) { events = append(events, event.Kind.String()) }
+		if _, err := migrator.Status(t.Context()); err != nil {
+			t.Fatalf("Status() error = %v", err)
+		}
+		if want := []string{"lock waiting", "locked"}; !slices.Equal(events, want) {
+			t.Errorf("events = %q, want %q", events, want)
+		}
+		finish(t, db, mock, false)
+	})
+
+	t.Run("unknown database", func(t *testing.T) {
+		db, mock := newMock(t)
+		mock.ExpectQuery("SELECT version()").WillReturnRows(versionRows("CockroachDB CCL v24.1.0"))
+		mock.ExpectClose()
+
+		_, err := migratorFor(db, migrasql.AutoLock, testMigrations()).Status(t.Context())
+		if err == nil || !strings.Contains(err.Error(), `migrasql: lock: cannot choose a lock for this database, version() is "CockroachDB CCL v24.1.0"`) {
+			t.Fatalf("Status() error = %v, want no lock chosen", err)
+		}
+		finish(t, db, mock, true)
+	})
+
+	t.Run("no version function", func(t *testing.T) {
+		db, mock := newMock(t)
+		mock.ExpectQuery("SELECT version()").WillReturnError(noFunction)
+		mock.ExpectQuery("SELECT sqlite_version()").WillReturnError(errors.New("no such function: sqlite_version"))
+		mock.ExpectClose()
+
+		_, err := migratorFor(db, migrasql.AutoLock, testMigrations()).Status(t.Context())
+		if err == nil || !strings.Contains(err.Error(), "cannot tell which database this is") || !strings.Contains(err.Error(), "no such function: sqlite_version") {
+			t.Fatalf("Status() error = %v, want the database unknown", err)
+		}
+		finish(t, db, mock, true)
+	})
+}
+
 func TestWithoutLock(t *testing.T) {
 	t.Run("exec", func(t *testing.T) {
 		db, mock := newMock(t)

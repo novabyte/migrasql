@@ -530,6 +530,39 @@ func TestIntegrationConcurrentMigrators(t *testing.T) {
 	})
 }
 
+func TestIntegrationAutoLock(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, e engine) {
+		db, _ := e.open(t)
+		source := &migrasql.DirMigrationSource{Dir: e.dir}
+		migrations, err := source.GetMigrations()
+		if err != nil {
+			t.Fatalf("GetMigrations() error = %v", err)
+		}
+		// On PostgreSQL, count the advisory locks from another connection
+		// while the first migration runs, to see AutoLock chose one.
+		advisoryLocks := ""
+		m := &migrasql.Migrator{DB: db, Source: source, Lock: migrasql.AutoLock, OnEvent: func(event migrasql.Event) {
+			if e.name == "postgres" && event.Kind == migrasql.EventStarted && advisoryLocks == "" {
+				advisoryLocks = queryString(t, db, "SELECT count(*)::text FROM pg_locks WHERE locktype = 'advisory'")
+			}
+		}}
+		done, err := m.Exec(t.Context(), migrasql.Up, migrasql.ExecOptions{})
+		if err != nil {
+			t.Fatalf("Exec(Up) with AutoLock error = %v", err)
+		}
+		if len(done) != len(migrations) {
+			t.Fatalf("Exec(Up) applied %d, want %d", len(done), len(migrations))
+		}
+		e.check(t, db)
+		if e.name == "postgres" && advisoryLocks != "1" {
+			t.Errorf("advisory locks while migrating = %q, want 1", advisoryLocks)
+		}
+		if got := states(t, m); countState(got, migrasql.Applied) != len(migrations) {
+			t.Errorf("Status() with AutoLock = %v, want all applied", got)
+		}
+	})
+}
+
 func TestIntegrationSchemaAndTable(t *testing.T) {
 	raw := os.Getenv(postgresURLEnv)
 	if raw == "" {

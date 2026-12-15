@@ -17,8 +17,10 @@ package migrasql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"hash/fnv"
+	"strings"
 )
 
 // LockFunc waits until it holds a lock for a history table, which stops other
@@ -31,6 +33,7 @@ type LockFunc func(ctx context.Context, conn *sql.Conn, schema, table string) (u
 var (
 	_ LockFunc = PostgresLock
 	_ LockFunc = MySQLLock
+	_ LockFunc = AutoLock
 )
 
 // PostgresLock is a LockFunc for PostgreSQL and compatible databases. It takes
@@ -92,6 +95,68 @@ func MySQLLock(ctx context.Context, conn *sql.Conn, schema, table string) (func(
 		}
 		return nil
 	}, nil
+}
+
+// AutoLock is a LockFunc which asks the database what it is, then locks like
+// PostgresLock on PostgreSQL and compatible databases, like MySQLLock on MySQL
+// and MariaDB, and not at all on SQLite, which has no lock that lasts longer
+// than a transaction. It suits a program which takes its database from its
+// configuration, so it can't know which one it has. Any other database is an
+// error, so choose a lock yourself for it. Asking costs one more query for
+// each Migrator call.
+func AutoLock(ctx context.Context, conn *sql.Conn, schema, table string) (func(context.Context) error, error) {
+	lock, err := detectLock(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	return lock(ctx, conn, schema, table)
+}
+
+// detectLock chooses the LockFunc for the database of conn. PostgreSQL and
+// MySQL both have version(), and SQLite has sqlite_version() instead. A failed
+// query outside a transaction leaves the connection usable on all of them.
+func detectLock(ctx context.Context, conn *sql.Conn) (LockFunc, error) {
+	var version string
+	err := conn.QueryRowContext(ctx, "SELECT version()").Scan(&version)
+	if err == nil {
+		if lock := lockForVersion(version); lock != nil {
+			return lock, nil
+		}
+		return nil, fmt.Errorf("cannot choose a lock for this database, version() is %q; set the lock yourself, or use none and run one migrator at a time", version)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if sqliteErr := conn.QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&version); sqliteErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, fmt.Errorf("cannot tell which database this is to choose a lock; set the lock yourself: %w", errors.Join(err, sqliteErr))
+	}
+	return noLock, nil
+}
+
+// lockForVersion returns the LockFunc for a database whose version() is
+// version, or nil if it is not known. PostgreSQL and its derivatives, such as
+// YugabyteDB, start with "PostgreSQL". MySQL and its derivatives, such as
+// MariaDB and Percona, start with the version number. CockroachDB starts with
+// "CockroachDB" and is not known, because its advisory lock functions don't
+// lock.
+func lockForVersion(version string) LockFunc {
+	switch {
+	case strings.HasPrefix(version, "PostgreSQL "):
+		return PostgresLock
+	case version != "" && '0' <= version[0] && version[0] <= '9':
+		return MySQLLock
+	default:
+		return nil
+	}
+}
+
+// noLock is the LockFunc for a database without a lock which lasts longer
+// than a transaction.
+func noLock(context.Context, *sql.Conn, string, string) (func(context.Context) error, error) {
+	return func(context.Context) error { return nil }, nil
 }
 
 // lockID turns a lock key into a number for Postgres advisory locks.
