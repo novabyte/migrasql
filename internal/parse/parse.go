@@ -164,11 +164,6 @@ func (s *Statement) String() string {
 // is a psql meta-command such as \set at the start of a line.
 func Parse(input string) ([]Statement, error) {
 	lexer := NewLexer(input)
-	defer func() {
-		for lexer.NextToken().Type != EOF {
-		}
-	}()
-
 	statements := make([]Statement, 0)
 	var (
 		comments []Token // only comments before the first token; later comments are carried in tokens
@@ -332,20 +327,18 @@ func lockingClause(tokens []Token, i int) bool {
 	if i < 0 {
 		return false
 	}
-	if tokens[i].Type == Update {
-		return true
-	}
 	switch keyword(tokens, i) {
-	case "SHARE", "NO", "KEY":
+	case "UPDATE", "SHARE", "NO", "KEY":
 		return true
 	}
 	return false
 }
 
 // keyword returns the upper case word of tokens[i] if it is an Ident which
-// can be a keyword, or "" otherwise. A word directly after ".", a backtick or
-// "@" is a name, as in NEW.end, `end` or the MySQL variable @end, and so is a
-// word directly between "[" and "]", as in the SQLite name [end].
+// can be a keyword, or "" otherwise. A quoted identifier keeps its quotes, so
+// it never equals a keyword. A word directly after "." or "@" is a name, as in
+// NEW.end or the MySQL variable @end, and so is a word directly between "["
+// and "]", as in the SQLite name [end].
 func keyword(tokens []Token, i int) string {
 	t := tokens[i]
 	if t.Type != Ident {
@@ -353,7 +346,7 @@ func keyword(tokens []Token, i int) string {
 	}
 	if t.Gap == GapNone && i > 0 {
 		switch prev := tokens[i-1]; {
-		case isChar(prev, "."), isChar(prev, "`"), isChar(prev, "@"):
+		case isChar(prev, "."), isChar(prev, "@"):
 			return ""
 		case isChar(prev, "[") && i+1 < len(tokens) && tokens[i+1].Gap == GapNone && isChar(tokens[i+1], "]"):
 			return ""
@@ -372,10 +365,12 @@ func nextSignificant(tokens []Token, i int) int {
 }
 
 // routineBody reports whether tokens start a CREATE statement for a TRIGGER,
-// PROCEDURE, FUNCTION or EVENT, and if so the index of the token after that
-// object type. A MariaDB anonymous block, BEGIN NOT ATOMIC ... END, is a
-// routine body too, starting at its BEGIN; Postgres has no NOT ATOMIC
-// transaction mode, so its BEGIN statements are not mistaken for one.
+// PROCEDURE, FUNCTION or EVENT, or a MySQL ALTER EVENT statement, and if so
+// the index of the token after that object type. ALTER EVENT can replace the
+// event's body, unlike ALTER FUNCTION, PROCEDURE or TRIGGER. A MariaDB
+// anonymous block, BEGIN NOT ATOMIC ... END, is a routine body too, starting
+// at its BEGIN; Postgres has no NOT ATOMIC transaction mode, so its BEGIN
+// statements are not mistaken for one.
 func routineBody(tokens []Token) (int, bool) {
 	c := cursor{tokens: tokens}
 	t, ok := c.next()
@@ -388,7 +383,15 @@ func routineBody(tokens []Token) (int, bool) {
 			return begin, true
 		}
 		return 0, false
-	case t.Type != Create:
+	case t.Type == Ident && strings.EqualFold(t.Val, "ALTER"):
+		if c.word("DEFINER") && !c.definer() {
+			return 0, false
+		}
+		if c.word("EVENT") {
+			return c.pos, true
+		}
+		return 0, false
+	case t.Type != Ident || !strings.EqualFold(t.Val, "CREATE"):
 		return 0, false
 	}
 	for {
@@ -403,8 +406,7 @@ func routineBody(tokens []Token) (int, bool) {
 			}
 		case "TEMP", "TEMPORARY", "CONSTRAINT", "AGGREGATE":
 		case "DEFINER":
-			c.char("=")
-			if !c.user() {
+			if !c.definer() {
 				return 0, false
 			}
 		case "TRIGGER", "PROCEDURE", "FUNCTION", "EVENT":
@@ -455,6 +457,12 @@ func (c *cursor) char(ch string) bool {
 	return false
 }
 
+// definer reads the rest of a MySQL DEFINER = user clause after its DEFINER.
+func (c *cursor) definer() bool {
+	c.char("=")
+	return c.user()
+}
+
 // user reads a MySQL account name such as 'root'@'localhost', root@localhost,
 // `root`@`%`, CURRENT_USER or CURRENT_USER().
 func (c *cursor) user() bool {
@@ -480,21 +488,11 @@ func (c *cursor) userPart(host bool) bool {
 		return false
 	case t.Type == String:
 		return true
-	case t.Type == OtherChar && t.Val == "`":
-		for {
-			t, ok := c.next()
-			if !ok {
-				return false
-			}
-			if t.Type == OtherChar && t.Val == "`" {
-				return true
-			}
-		}
 	case t.Type == Ident || (host && t.Type == OtherChar):
 		// An unquoted host such as 127.0.0.1 is lexed as several adjacent tokens.
 		for host && c.pos < len(c.tokens) {
 			next := c.tokens[c.pos]
-			if next.Gap != GapNone || (next.Type != Ident && next.Type != OtherChar) || next.Val == "`" {
+			if next.Gap != GapNone || (next.Type != Ident && next.Type != OtherChar) {
 				break
 			}
 			c.pos++

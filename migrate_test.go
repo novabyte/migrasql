@@ -88,11 +88,21 @@ func TestParseMigration(t *testing.T) {
 			wantDown:              []string{"DROP INDEX CONCURRENTLY i"},
 			wantNoTransactionDown: true,
 		}, {
-			name: "directive styles and case",
+			name: "block comment directive without spaces",
 			input: `
-	/* +migrate up */
+	-- +migrate Up
 	CREATE TABLE t (id int);
-	# +migrate DOWN
+	/*+migrate Down*/
+	DROP TABLE t;
+	`,
+			wantUp:   []string{"CREATE TABLE t (id int)"},
+			wantDown: []string{"DROP TABLE t"},
+		}, {
+			name: "marker in any case",
+			input: `
+	-- +Migrate Up
+	CREATE TABLE t (id int);
+	-- +Migrate Down
 	DROP TABLE t;
 	`,
 			wantUp:   []string{"CREATE TABLE t (id int)"},

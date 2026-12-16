@@ -197,13 +197,12 @@ func statementWords(statement string) (top, all []string) {
 		t := lexer.NextToken()
 		switch t.Type {
 		case parse.EOF, parse.Error:
-			// The lexer stops after either, so it doesn't need draining.
 			return top, all
 		case parse.Comment, parse.Hint:
 			continue
 		}
 		text := t.Val
-		if t.Type != parse.String && t.Type != parse.OtherChar && t.Type != parse.Semicolon && !strings.HasPrefix(text, `"`) {
+		if t.Type != parse.String && t.Type != parse.OtherChar && t.Type != parse.Semicolon && !strings.HasPrefix(text, `"`) && !strings.HasPrefix(text, "`") {
 			text = strings.ToUpper(text)
 		}
 		all = append(all, text)

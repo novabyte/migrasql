@@ -25,68 +25,38 @@ type TokenType int
 
 const (
 	EOF TokenType = iota
-	Alter
 	Comment
-	Create
-	Delete
-	Do
-	Drop
 	Error
-	Grant
 	// Hint is a block comment which the database reads, either a MySQL
 	// executable comment "/*! */" or an optimizer hint "/*+ */".
 	Hint
+	// Ident is a word, which may be a keyword, or a quoted identifier
+	// including its double quotes or backticks.
 	Ident
-	Insert
 	OtherChar
-	Select
 	Semicolon
 	String
-	Truncate
-	Update
-	With
 )
 
+// String returns the name of the token type.
 func (t TokenType) String() string {
 	switch t {
 	case EOF:
 		return "EOF"
-	case Alter:
-		return "ALTER"
 	case Comment:
 		return "Comment"
-	case Create:
-		return "CREATE"
-	case Delete:
-		return "DELETE"
-	case Do:
-		return "DO"
-	case Drop:
-		return "DROP"
 	case Error:
 		return "Error"
-	case Grant:
-		return "GRANT"
 	case Hint:
 		return "Hint"
 	case Ident:
 		return "Ident"
-	case Insert:
-		return "INSERT"
 	case OtherChar:
 		return "OtherChar"
-	case Select:
-		return "SELECT"
-	case String:
-		return "String"
 	case Semicolon:
 		return ";"
-	case Truncate:
-		return "TRUNCATE"
-	case Update:
-		return "UPDATE"
-	case With:
-		return "WITH"
+	case String:
+		return "String"
 	default:
 		return fmt.Sprintf("TokenType(%d)", int(t))
 	}
@@ -112,6 +82,7 @@ type Token struct {
 	Gap  Gap
 }
 
+// String returns the token for debugging output.
 func (t Token) String() string {
 	return fmt.Sprintf("Token{Line: %d, Type: %s, Val: %s}", t.Line, t.Type.String(), t.Val)
 }
@@ -124,42 +95,37 @@ type Lexer struct {
 	start     int
 	startLine int // the line of start
 	gap       Gap
-	tokens    chan Token
+	state     stateFn // nil once the EOF or an Error token has been emitted
+	pending   []Token // emitted tokens which NextToken has not returned yet
 }
 
 // byteOrderMark is the UTF-8 encoding of U+FEFF, which some editors write at
 // the start of a file.
 const byteOrderMark = "\ufeff"
 
-// NewLexer constructs a Lexer and starts the goroutine scanner. A byte order
-// mark at the start of input is skipped.
-// The tokens channel should be drained, or call NextToken until the EOF token.
+// NewLexer constructs a Lexer which scans input. A byte order mark at the
+// start of input is skipped.
 func NewLexer(input string) *Lexer {
-	lexer := &Lexer{
+	return &Lexer{
 		input:     strings.TrimPrefix(input, byteOrderMark),
 		line:      1,
 		startLine: 1,
-		tokens:    make(chan Token, 16),
+		state:     lexInitial,
 	}
-	go lexer.run()
-	return lexer
 }
 
-// NextToken returns the next token from the scanner channel.
+// NextToken scans and returns the next token. After the EOF token or an Error
+// token it returns an EOF token on every call.
 func (l *Lexer) NextToken() Token {
-	return <-l.tokens
-}
-
-func (l *Lexer) backup() {
-	if l.pos == 0 {
-		return
+	for len(l.pending) == 0 {
+		if l.state == nil {
+			return Token{Line: l.line, Type: EOF}
+		}
+		l.state = l.state(l)
 	}
-	_, size := utf8.DecodeLastRuneInString(l.input[:l.pos])
-	r, _ := utf8.DecodeRuneInString(l.input[l.pos-size:])
-	l.pos -= size
-	if r == '\n' {
-		l.line--
-	}
+	t := l.pending[0]
+	l.pending = append(l.pending[:0], l.pending[1:]...)
+	return t
 }
 
 func (l *Lexer) current() string {
@@ -167,7 +133,7 @@ func (l *Lexer) current() string {
 }
 
 func (l *Lexer) emit(t TokenType, val string) {
-	l.tokens <- Token{Line: l.line, Type: t, Val: val, Gap: l.gap}
+	l.pending = append(l.pending, Token{Line: l.line, Type: t, Val: val, Gap: l.gap})
 	l.start, l.startLine = l.pos, l.line
 	if t == Comment {
 		l.widenGap(GapSpace)
@@ -200,7 +166,7 @@ func (l *Lexer) ignore() {
 // errorf emits an Error token on the line where the current token started,
 // and stops the lexer.
 func (l *Lexer) errorf(format string, args ...any) stateFn {
-	l.tokens <- Token{Line: l.startLine, Type: Error, Val: fmt.Sprintf(format, args...)}
+	l.pending = append(l.pending, Token{Line: l.startLine, Type: Error, Val: fmt.Sprintf(format, args...)})
 	return nil
 }
 
@@ -226,63 +192,57 @@ func (l *Lexer) peek() rune {
 	return r
 }
 
+// stateFn scans from the current position and returns the next state, or nil
+// to stop. A state emits at most one token before it returns, so NextToken
+// never holds more than one pending token.
 type stateFn func(*Lexer) stateFn
 
-func (l *Lexer) run() {
-	for state := lexInitial; state != nil; {
-		state = state(l)
-	}
-	close(l.tokens)
-}
-
 func lexInitial(l *Lexer) stateFn {
-	for {
-		r := l.next()
-		switch {
-		case r == eof:
-			l.emit(EOF, "")
-			return nil
-		case isWhitespace(r):
-			l.whitespace(r)
-			for isWhitespace(l.peek()) {
-				l.whitespace(l.next())
-			}
-			l.ignore()
-		case r == '-' && l.peek() == '-':
-			l.next()
-			return lexLineComment(len("--"))
-		case r == '#' && l.atLineStart() && isHashCommentFollower(l.peek()):
-			return lexLineComment(len("#"))
-		case r == '/' && l.peek() == '*':
-			return lexBlockComment
-		case r == ';':
-			l.emit(Semicolon, ";")
-		case r == '\'':
-			return lexString
-		case r == '"':
-			return lexQuotedIdent
-		case (r == 'E' || r == 'e') && l.peek() == '\'':
-			l.next()
-			return lexEscapeString
-		case r == '$':
-			if delim, ok := l.lexDollarOpen(); ok {
-				return lexDollarString(delim)
-			}
-			l.emit(OtherChar, l.current())
-		case r == '\\' && l.atLineStart():
-			if command := psqlCommand(l.input[l.pos:]); command != "" {
-				return l.errorf("psql meta-command \\%s on line %d is not supported, migrations are sent to the database as SQL", command, l.startLine)
-			}
-			l.emit(OtherChar, l.current())
-		case isIdentStart(r):
-			l.backup()
-			return lexIdentOrKeyword
-		default:
-			// The source text rather than string(r), so an invalid UTF-8 byte
-			// is passed through unchanged instead of becoming U+FFFD.
-			l.emit(OtherChar, l.current())
+	r := l.next()
+	switch {
+	case r == eof:
+		l.emit(EOF, "")
+		return nil
+	case isWhitespace(r):
+		l.whitespace(r)
+		for isWhitespace(l.peek()) {
+			l.whitespace(l.next())
 		}
+		l.ignore()
+	case r == '-' && l.peek() == '-':
+		l.next()
+		return lexLineComment(len("--"))
+	case r == '#' && l.atLineStart() && isHashCommentFollower(l.peek()):
+		return lexLineComment(len("#"))
+	case r == '/' && l.peek() == '*':
+		return lexBlockComment
+	case r == ';':
+		l.emit(Semicolon, ";")
+	case r == '\'':
+		return lexString
+	case r == '"' || r == '`':
+		return lexQuotedIdent(r)
+	case (r == 'E' || r == 'e') && l.peek() == '\'':
+		l.next()
+		return lexEscapeString
+	case r == '$':
+		if delim, ok := l.lexDollarOpen(); ok {
+			return lexDollarString(delim)
+		}
+		l.emit(OtherChar, l.current())
+	case r == '\\' && l.atLineStart():
+		if command := psqlCommand(l.input[l.pos:]); command != "" {
+			return l.errorf("psql meta-command \\%s on line %d is not supported, migrations are sent to the database as SQL", command, l.startLine)
+		}
+		l.emit(OtherChar, l.current())
+	case isIdentStart(r):
+		return lexIdent
+	default:
+		// The source text rather than string(r), so an invalid UTF-8 byte
+		// is passed through unchanged instead of becoming U+FFFD.
+		l.emit(OtherChar, l.current())
 	}
+	return lexInitial
 }
 
 // lexLineComment reads a comment up to the end of its line. A carriage return
@@ -350,7 +310,11 @@ func lexBlockComment(l *Lexer) stateFn {
 			depth--
 			if depth == 0 {
 				body := l.current()
-				if strings.HasPrefix(body, "/*!") || strings.HasPrefix(body, "/*+") {
+				// A directive written as /*+migrate Down*/, in any case,
+				// looks like an optimizer hint, but it is for the migration
+				// parser.
+				if strings.HasPrefix(body, "/*!") ||
+					(strings.HasPrefix(body, "/*+") && !hasPrefixFold(body[len("/*"):], directiveMarker)) {
 					l.emit(Hint, body)
 				} else {
 					l.emit(Comment, body)
@@ -397,19 +361,22 @@ func lexEscapeString(l *Lexer) stateFn {
 	}
 }
 
-func lexQuotedIdent(l *Lexer) stateFn {
-	for {
-		r := l.next()
-		switch {
-		case r == eof:
-			return l.errorf("unclosed quoted identifier starting on line %d", l.startLine)
-		case r == '"':
-			if l.peek() == '"' {
-				l.next()
-				continue
+// lexQuotedIdent reads an identifier quoted with double quotes, or with
+// backticks as in MySQL, where a doubled quote character stands for itself.
+func lexQuotedIdent(quote rune) stateFn {
+	return func(l *Lexer) stateFn {
+		for {
+			switch l.next() {
+			case eof:
+				return l.errorf("unclosed quoted identifier starting on line %d", l.startLine)
+			case quote:
+				if l.peek() == quote {
+					l.next()
+					continue
+				}
+				l.emit(Ident, l.current())
+				return lexInitial
 			}
-			l.emit(Ident, l.current())
-			return lexInitial
 		}
 	}
 }
@@ -437,9 +404,7 @@ func lexDollarString(delim string) stateFn {
 				return l.errorf("unclosed dollar-quoted string starting on line %d", l.startLine)
 			}
 			if strings.HasPrefix(l.input[l.pos:], delim) {
-				for i := 0; i < len(delim); i++ {
-					l.next() // consume closing delimiter
-				}
+				l.pos += len(delim) // a tag never contains a newline
 				l.emit(String, l.current())
 				return lexInitial
 			}
@@ -448,38 +413,12 @@ func lexDollarString(delim string) stateFn {
 	}
 }
 
-func lexIdentOrKeyword(l *Lexer) stateFn {
-	l.next()
+// lexIdent reads the rest of a word after its first character.
+func lexIdent(l *Lexer) stateFn {
 	for isIdentContinue(l.peek()) {
 		l.next()
 	}
-	word := l.current()
-	switch strings.ToUpper(word) {
-	case "ALTER":
-		l.emit(Alter, word)
-	case "CREATE":
-		l.emit(Create, word)
-	case "DELETE":
-		l.emit(Delete, word)
-	case "DO":
-		l.emit(Do, word)
-	case "DROP":
-		l.emit(Drop, word)
-	case "GRANT":
-		l.emit(Grant, word)
-	case "INSERT":
-		l.emit(Insert, word)
-	case "SELECT":
-		l.emit(Select, word)
-	case "TRUNCATE":
-		l.emit(Truncate, word)
-	case "UPDATE":
-		l.emit(Update, word)
-	case "WITH":
-		l.emit(With, word)
-	default:
-		l.emit(Ident, word)
-	}
+	l.emit(Ident, l.current())
 	return lexInitial
 }
 

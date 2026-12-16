@@ -32,6 +32,7 @@ func TestNoTransactionCommand(t *testing.T) {
 		{name: "create unique index concurrently lowercase", statement: "create unique index concurrently if not exists i on t (a)", want: "CREATE INDEX CONCURRENTLY"},
 		{name: "create index", statement: "CREATE INDEX i ON t (a)"},
 		{name: "create index named concurrently", statement: `CREATE INDEX "concurrently" ON t (a)`},
+		{name: "create index named concurrently in backticks", statement: "CREATE INDEX `concurrently` ON t (a)"},
 		{name: "drop index concurrently", statement: "DROP INDEX CONCURRENTLY IF EXISTS i", want: "DROP INDEX CONCURRENTLY"},
 		{name: "drop index", statement: "DROP INDEX i"},
 		{name: "create database", statement: "CREATE DATABASE app", want: "CREATE DATABASE"},

@@ -42,6 +42,8 @@ func FuzzParse(f *testing.F) {
 		"CREATE RULE r AS ON INSERT TO v DO INSTEAD (INSERT INTO a VALUES (NEW.x); NOTIFY v);\nCREATE FUNCTION f(begin date) RETURNS TABLE (begin date) LANGUAGE sql BEGIN ATOMIC SELECT begin; END;",
 		"BEGIN NOT ATOMIC FOR i IN 1..3 DO SELECT CASE WHEN i THEN 1 END FOR UPDATE; END FOR; SET @end = 1; END;",
 		"\ufeff-- +migrate Up\r\nSELECT 'a'\r'b';\f\vSELECT été, $é$;$é$, [end] FROM t;\n\\N",
+		"/*+migrate Up*/\nCREATE TABLE `a;b` (`my  table` int, `c--d` int, `e``f` text);\nDO $é$ BEGIN NULL; END $é$;\nSELECT 1;",
+		"-- +Migrate Up\nALTER DEFINER=`u`@`%` EVENT e DO BEGIN UPDATE t SET delimiter = ';'; END;\n/*+MIGRATE Down*/\nALTER EVENT e DISABLE;\n",
 	}
 	for _, seed := range seeds {
 		f.Add(seed)

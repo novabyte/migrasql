@@ -16,6 +16,17 @@ BEGIN
     SET NEW.name = TRIM(NEW.name);
 END;
 
+CREATE EVENT widgets_cleanup ON SCHEDULE EVERY 1 DAY DISABLE
+DO DELETE FROM widgets WHERE id < 0;
+
+ALTER EVENT widgets_cleanup
+DO
+BEGIN
+    DELETE FROM widgets WHERE id < 0;
+    UPDATE widgets SET name = TRIM(name) WHERE name <> TRIM(name);
+END;
+
 -- +migrate Down
+DROP EVENT widgets_cleanup;
 DROP TRIGGER widgets_name_trim;
 DROP PROCEDURE add_widgets;
