@@ -143,7 +143,7 @@ func (s MigrationState) String() string {
 	case Missing:
 		return "missing"
 	default:
-		panic("unreachable")
+		return fmt.Sprintf("MigrationState(%d)", int(s))
 	}
 }
 
@@ -214,7 +214,7 @@ func (k EventKind) String() string {
 	case EventStatement:
 		return "statement"
 	default:
-		panic("unreachable")
+		return fmt.Sprintf("EventKind(%d)", int(k))
 	}
 }
 

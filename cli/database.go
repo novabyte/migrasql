@@ -44,7 +44,7 @@ func (e engine) String() string {
 	case engineSQLite:
 		return "sqlite"
 	default:
-		panic("unreachable")
+		return fmt.Sprintf("engine(%d)", int(e))
 	}
 }
 

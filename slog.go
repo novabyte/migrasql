@@ -91,6 +91,6 @@ func eventLevel(kind EventKind) (slog.Level, string) {
 	case EventStatement:
 		return slog.LevelDebug, "statement completed"
 	default:
-		panic("unreachable")
+		return slog.LevelInfo, "migration event " + kind.String()
 	}
 }

@@ -127,6 +127,12 @@ func TestLogEvents(t *testing.T) {
 			level: "DEBUG",
 			msg:   "statement completed",
 			attrs: with(map[string]any{"statement": float64(1), "statements": float64(1), "duration": float64(0), "sql": "DROP TABLE a"}),
+		}, {
+			name:  "unknown kind",
+			event: Event{Kind: EventKind(99), Direction: MigrationDirection(7), Migration: migration},
+			level: "INFO",
+			msg:   "migration event EventKind(99)",
+			attrs: with(map[string]any{"direction": "MigrationDirection(7)"}),
 		},
 	}
 	for _, tt := range cases {

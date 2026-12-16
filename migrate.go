@@ -46,7 +46,7 @@ func (d MigrationDirection) String() string {
 	case Down:
 		return "down"
 	default:
-		panic("unreachable")
+		return fmt.Sprintf("MigrationDirection(%d)", int(d))
 	}
 }
 

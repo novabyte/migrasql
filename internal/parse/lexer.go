@@ -88,7 +88,7 @@ func (t TokenType) String() string {
 	case With:
 		return "WITH"
 	default:
-		panic("unreachable")
+		return fmt.Sprintf("TokenType(%d)", int(t))
 	}
 }
 
