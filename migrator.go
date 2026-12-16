@@ -401,7 +401,7 @@ func (m *Migrator) session(ctx context.Context, create bool, fn func(*session) e
 		table = m.Schema + "." + tableName
 	}
 
-	migrations, err := m.Source.GetMigrations()
+	migrations, err := m.Source.Load()
 	if err != nil {
 		return err
 	}

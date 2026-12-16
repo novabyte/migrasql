@@ -98,15 +98,15 @@ func (m *Migration) statementLine(direction MigrationDirection, index int) int {
 
 // MigrationSource provides migrations.
 type MigrationSource interface {
-	// GetMigrations returns all available migrations in ascending order by
-	// ID, compared as plain text. An ID may only use ASCII letters, digits,
+	// Load returns all available migrations in ascending order by ID,
+	// compared as plain text. An ID may only use ASCII letters, digits,
 	// '.', '_' and '-', can be at most 191 characters, and must be unique
 	// ignoring case, so it can be stored in the history table on every
 	// database. A timestamp or zero-padded number prefix such as
 	// "20260312120000_" or "0002_" is recommended to make the order clear.
 	// Numbered IDs whose text order contradicts their numbers, such as
 	// "10_a.sql" before "2_b.sql", are an error.
-	GetMigrations() ([]*Migration, error)
+	Load() ([]*Migration, error)
 }
 
 var _ MigrationSource = (*FSMigrationSource)(nil)
@@ -123,9 +123,9 @@ type FSMigrationSource struct {
 	RootDir string
 }
 
-// GetMigrations reads and parses the SQL files in RootDir and returns them as
+// Load reads and parses the SQL files in RootDir and returns them as
 // migrations sorted by ID.
-func (m *FSMigrationSource) GetMigrations() ([]*Migration, error) {
+func (m *FSMigrationSource) Load() ([]*Migration, error) {
 	if m.FileSystem == nil {
 		return nil, fmt.Errorf("migrasql: FSMigrationSource has no FileSystem")
 	}
@@ -170,9 +170,9 @@ type DirMigrationSource struct {
 	Dir string
 }
 
-// GetMigrations reads and parses the SQL files in Dir and returns them as
+// Load reads and parses the SQL files in Dir and returns them as
 // migrations sorted by ID.
-func (m *DirMigrationSource) GetMigrations() ([]*Migration, error) {
+func (m *DirMigrationSource) Load() ([]*Migration, error) {
 	if m.Dir == "" {
 		return nil, fmt.Errorf("migrasql: DirMigrationSource has no Dir")
 	}
@@ -182,7 +182,7 @@ func (m *DirMigrationSource) GetMigrations() ([]*Migration, error) {
 	}
 	defer root.Close()
 	source := &FSMigrationSource{FileSystem: root.FS()}
-	return source.GetMigrations()
+	return source.Load()
 }
 
 // parseMigration builds a migration from SQL source text. Statements are
@@ -260,9 +260,9 @@ type MemoryMigrationSource struct {
 	Migrations []*Migration
 }
 
-// GetMigrations returns a copy of the stored migrations sorted by ID. The
-// order of Migrations is left unchanged.
-func (m *MemoryMigrationSource) GetMigrations() ([]*Migration, error) {
+// Load returns a copy of the stored migrations sorted by ID. The order of
+// Migrations is left unchanged.
+func (m *MemoryMigrationSource) Load() ([]*Migration, error) {
 	migrations := slices.Clone(m.Migrations)
 	if err := sortMigrations(migrations); err != nil {
 		return nil, err

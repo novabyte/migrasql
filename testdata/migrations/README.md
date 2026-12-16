@@ -1,1 +1,1 @@
-Fixtures for the embedded migration source tests. Files without a .sql suffix should be ignored.
+Fixtures for the migration source tests, which read this directory from disk. Files without a .sql suffix, such as this one, should be ignored.

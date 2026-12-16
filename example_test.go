@@ -84,7 +84,7 @@ func ExampleFSMigrationSource() {
 		"migrations/002_names.sql": {Data: []byte("-- +migrate Up\nALTER TABLE users ADD COLUMN name text;\n")},
 	}
 	source := &migrasql.FSMigrationSource{FileSystem: files, RootDir: "migrations"}
-	migrations, err := source.GetMigrations()
+	migrations, err := source.Load()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func ExampleCheckPostgres() {
 		"002_users_email.sql": {Data: []byte("-- +migrate Up\nCREATE INDEX CONCURRENTLY users_email ON users (email);\n\n-- +migrate Down notransaction\nDROP INDEX CONCURRENTLY users_email;\n")},
 	}
 	source := &migrasql.FSMigrationSource{FileSystem: files}
-	migrations, err := source.GetMigrations()
+	migrations, err := source.Load()
 	if err != nil {
 		log.Fatal(err)
 	}

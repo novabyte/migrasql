@@ -58,7 +58,7 @@ func (w Warning) String() string {
 // migrations, with Up before Down. Call it in a test to catch these before a
 // migration reaches a database:
 //
-//	migrations, err := source.GetMigrations()
+//	migrations, err := source.Load()
 //	...
 //	for _, warning := range migrasql.CheckPostgres(migrations) {
 //		t.Error(warning)

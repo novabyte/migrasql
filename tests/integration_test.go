@@ -298,9 +298,9 @@ func TestIntegrationLifecycle(t *testing.T) {
 		ctx := t.Context()
 		db, _ := e.open(t)
 		source := &migrasql.DirMigrationSource{Dir: e.dir}
-		migrations, err := source.GetMigrations()
+		migrations, err := source.Load()
 		if err != nil {
-			t.Fatalf("GetMigrations() error = %v", err)
+			t.Fatalf("Load() error = %v", err)
 		}
 		n := len(migrations)
 		m := &migrasql.Migrator{DB: db, Source: source, Lock: e.lock}
@@ -534,9 +534,9 @@ func TestIntegrationAutoLock(t *testing.T) {
 	forEachEngine(t, func(t *testing.T, e engine) {
 		db, _ := e.open(t)
 		source := &migrasql.DirMigrationSource{Dir: e.dir}
-		migrations, err := source.GetMigrations()
+		migrations, err := source.Load()
 		if err != nil {
-			t.Fatalf("GetMigrations() error = %v", err)
+			t.Fatalf("Load() error = %v", err)
 		}
 		// On PostgreSQL, count the advisory locks from another connection
 		// while the first migration runs, to see AutoLock chose one.

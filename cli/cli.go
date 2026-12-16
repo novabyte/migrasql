@@ -940,7 +940,7 @@ func (r *runner) validateCommand(*flag.FlagSet) func(context.Context, []string) 
 		if err != nil {
 			return err
 		}
-		migrations, err := source.GetMigrations()
+		migrations, err := source.Load()
 		if err != nil {
 			return err
 		}

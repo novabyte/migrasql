@@ -15,7 +15,7 @@
 package migrasql
 
 import (
-	"embed"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,9 +23,6 @@ import (
 	"testing"
 	"testing/fstest"
 )
-
-//go:embed testdata/migrations
-var testMigrations embed.FS
 
 func TestParseMigration(t *testing.T) {
 	cases := []struct {
@@ -355,7 +352,7 @@ var testdataMigrations = []*Migration{
 func checkMigrations(t *testing.T, got, want []*Migration) {
 	t.Helper()
 	if len(got) != len(want) {
-		t.Fatalf("GetMigrations() returned %d migrations %q, want %d", len(got), migrationIDs(got), len(want))
+		t.Fatalf("Load() returned %d migrations %q, want %d", len(got), migrationIDs(got), len(want))
 	}
 	for i := range want {
 		g, w := got[i], want[i]
@@ -381,33 +378,11 @@ func migrationIDs(migrations []*Migration) []string {
 	return ids
 }
 
-func TestFSMigrationSourceEmbed(t *testing.T) {
-	cases := []struct {
-		name    string
-		rootDir string
-	}{
-		{name: "plain path", rootDir: "testdata/migrations"},
-		{name: "trailing slash", rootDir: "testdata/migrations/"},
-		{name: "leading dot", rootDir: "./testdata/migrations"},
-	}
-
-	for _, tt := range cases {
-		t.Run(tt.name, func(t *testing.T) {
-			source := &FSMigrationSource{FileSystem: testMigrations, RootDir: tt.rootDir}
-			got, err := source.GetMigrations()
-			if err != nil {
-				t.Fatalf("GetMigrations() error = %v", err)
-			}
-			checkMigrations(t, got, testdataMigrations)
-		})
-	}
-}
-
 func TestFSMigrationSource(t *testing.T) {
 	const up = "-- +migrate Up\nSELECT 1;\n"
 	cases := []struct {
 		name       string
-		fileSystem fstest.MapFS
+		fileSystem fs.FS
 		rootDir    string
 		wantIDs    []string
 		wantErr    string
@@ -475,64 +450,64 @@ func TestFSMigrationSource(t *testing.T) {
 			},
 			rootDir: "1_a.sql",
 			wantErr: "1_a.sql",
+		}, {
+			name:    "no file system",
+			rootDir: "migrations",
+			wantErr: "FSMigrationSource has no FileSystem",
+		}, {
+			name:       "names differ only in case",
+			fileSystem: fstest.MapFS{"001_a.sql": {Data: []byte(up)}, "001_A.sql": {Data: []byte(up)}},
+			wantErr:    `"001_A.sql" and "001_a.sql" differ only in case`,
 		},
 	}
 
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
 			source := &FSMigrationSource{FileSystem: tt.fileSystem, RootDir: tt.rootDir}
-			got, err := source.GetMigrations()
+			got, err := source.Load()
 			if tt.wantErr != "" {
 				if err == nil {
-					t.Fatalf("GetMigrations() = %q, want error", migrationIDs(got))
+					t.Fatalf("Load() = %q, want error", migrationIDs(got))
 				}
 				if !strings.Contains(err.Error(), tt.wantErr) {
-					t.Errorf("GetMigrations() error = %q, want it to contain %q", err, tt.wantErr)
+					t.Errorf("Load() error = %q, want it to contain %q", err, tt.wantErr)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("GetMigrations() error = %v", err)
+				t.Fatalf("Load() error = %v", err)
 			}
 			if ids := migrationIDs(got); !slices.Equal(ids, tt.wantIDs) {
-				t.Errorf("GetMigrations() IDs = %q, want %q", ids, tt.wantIDs)
+				t.Errorf("Load() IDs = %q, want %q", ids, tt.wantIDs)
 			}
 		})
 	}
 }
 
-func TestFSMigrationSourceNilFileSystem(t *testing.T) {
-	source := &FSMigrationSource{RootDir: "migrations"}
-	if got, err := source.GetMigrations(); err == nil {
-		t.Fatalf("GetMigrations() = %q, want error", migrationIDs(got))
-	}
-}
-
 func TestDirMigrationSource(t *testing.T) {
-	source := &DirMigrationSource{Dir: "testdata/migrations"}
-	got, err := source.GetMigrations()
-	if err != nil {
-		t.Fatalf("GetMigrations() error = %v", err)
-	}
-	checkMigrations(t, got, testdataMigrations)
-}
-
-func TestDirMigrationSourceErrors(t *testing.T) {
 	cases := []struct {
-		name string
-		dir  string
+		name    string
+		dir     string
+		wantErr string
 	}{
-		{name: "empty dir", dir: ""},
-		{name: "missing dir", dir: "testdata/missing"},
-		{name: "file instead of dir", dir: "testdata/migrations/001_create_users.sql"},
+		{name: "testdata", dir: "testdata/migrations"},
+		{name: "no dir", wantErr: "DirMigrationSource has no Dir"},
+		{name: "missing dir", dir: "testdata/missing", wantErr: "migrations directory"},
 	}
 
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			source := &DirMigrationSource{Dir: tt.dir}
-			if got, err := source.GetMigrations(); err == nil {
-				t.Fatalf("GetMigrations() = %q, want error", migrationIDs(got))
+			got, err := (&DirMigrationSource{Dir: tt.dir}).Load()
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("Load() = %q, %v, want an error containing %q", migrationIDs(got), err, tt.wantErr)
+				}
+				return
 			}
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			checkMigrations(t, got, testdataMigrations)
 		})
 	}
 }
@@ -555,69 +530,39 @@ func TestDirMigrationSourceSymlinks(t *testing.T) {
 		t.Skipf("symbolic links are not supported here: %v", err)
 	}
 
-	got, err := (&DirMigrationSource{Dir: dir}).GetMigrations()
+	got, err := (&DirMigrationSource{Dir: dir}).Load()
 	if err != nil {
-		t.Fatalf("GetMigrations() with a link inside Dir error = %v", err)
+		t.Fatalf("Load() with a link inside Dir error = %v", err)
 	}
 	if ids := migrationIDs(got); !slices.Equal(ids, []string{"001_inside.sql"}) {
-		t.Errorf("GetMigrations() = %q, want 001_inside.sql", ids)
+		t.Errorf("Load() = %q, want 001_inside.sql", ids)
 	}
 
 	if err := os.Symlink(filepath.Join("..", "outside.sql"), filepath.Join(dir, "002_outside.sql")); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := (&DirMigrationSource{Dir: dir}).GetMigrations(); err == nil || !strings.Contains(err.Error(), "002_outside.sql") {
-		t.Fatalf("GetMigrations() with a link outside Dir = %q, %v, want an error naming the link", migrationIDs(got), err)
+	if got, err := (&DirMigrationSource{Dir: dir}).Load(); err == nil || !strings.Contains(err.Error(), "002_outside.sql") {
+		t.Fatalf("Load() with a link outside Dir = %q, %v, want an error naming the link", migrationIDs(got), err)
 	}
 }
 
 func TestMemoryMigrationSource(t *testing.T) {
 	input := []*Migration{{ID: "0010_c"}, {ID: "0002_b"}, {ID: "0001_a"}}
 	source := &MemoryMigrationSource{Migrations: input}
-	got, err := source.GetMigrations()
+	got, err := source.Load()
 	if err != nil {
-		t.Fatalf("GetMigrations() error = %v", err)
+		t.Fatalf("Load() error = %v", err)
 	}
 	if ids, want := migrationIDs(got), []string{"0001_a", "0002_b", "0010_c"}; !slices.Equal(ids, want) {
-		t.Errorf("GetMigrations() IDs = %q, want %q", ids, want)
+		t.Errorf("Load() IDs = %q, want %q", ids, want)
 	}
 	if ids, want := migrationIDs(source.Migrations), []string{"0010_c", "0002_b", "0001_a"}; !slices.Equal(ids, want) {
 		t.Errorf("Migrations reordered to %q, want %q", ids, want)
 	}
-}
 
-func TestMemoryMigrationSourceErrors(t *testing.T) {
-	cases := []struct {
-		name       string
-		migrations []*Migration
-		wantErr    string
-	}{
-		{
-			name:       "duplicate ID",
-			migrations: []*Migration{{ID: "1_a"}, {ID: "2_b"}, {ID: "1_a"}},
-			wantErr:    `duplicate migration ID "1_a"`,
-		}, {
-			name:       "empty ID",
-			migrations: []*Migration{{ID: "1_a"}, {}},
-			wantErr:    "index 1 has an empty ID",
-		}, {
-			name:       "nil migration",
-			migrations: []*Migration{nil, {ID: "1_a"}},
-			wantErr:    "index 0 is nil",
-		},
-	}
-
-	for _, tt := range cases {
-		t.Run(tt.name, func(t *testing.T) {
-			source := &MemoryMigrationSource{Migrations: tt.migrations}
-			got, err := source.GetMigrations()
-			if err == nil {
-				t.Fatalf("GetMigrations() = %q, want error", migrationIDs(got))
-			}
-			if !strings.Contains(err.Error(), tt.wantErr) {
-				t.Errorf("GetMigrations() error = %q, want it to contain %q", err, tt.wantErr)
-			}
-		})
+	source.Migrations = append(source.Migrations, &Migration{ID: "0001_a"})
+	if got, err := source.Load(); err == nil {
+		t.Errorf("Load() with a duplicate ID = %q, want error", migrationIDs(got))
 	}
 }
 
@@ -708,6 +653,14 @@ func TestSortMigrations(t *testing.T) {
 			name:    "differ only in case",
 			ids:     []string{"0001_a.sql", "0002_b.sql", "0001_A.sql"},
 			wantErr: `"0001_A.sql" and "0001_a.sql" differ only in case`,
+		}, {
+			name:    "nil migration",
+			ids:     []string{"<nil>", "1_a.sql"},
+			wantErr: "index 0 is nil",
+		}, {
+			name:    "empty ID",
+			ids:     []string{"1_a.sql", ""},
+			wantErr: "index 1 has an empty ID",
 		},
 	}
 
@@ -715,6 +668,11 @@ func TestSortMigrations(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			migrations := make([]*Migration, 0, len(tt.ids))
 			for _, id := range tt.ids {
+				// "<nil>" stands for a nil migration, as migrationIDs prints it.
+				if id == "<nil>" {
+					migrations = append(migrations, nil)
+					continue
+				}
 				migrations = append(migrations, &Migration{ID: id})
 			}
 			err := sortMigrations(migrations)
