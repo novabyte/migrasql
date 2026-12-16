@@ -92,22 +92,3 @@ func ExampleFSMigrationSource() {
 		fmt.Println(migration.ID, migration.UpStatements, migration.DownStatements)
 	}
 }
-
-// CheckPostgres finds statements which PostgreSQL won't run in a transaction,
-// so a test can report them before a migration reaches a database.
-func ExampleCheckPostgres() {
-	files := fstest.MapFS{
-		"001_users.sql":       {Data: []byte("-- +migrate Up\nCREATE TABLE users (id bigint PRIMARY KEY, email text);\n")},
-		"002_users_email.sql": {Data: []byte("-- +migrate Up\nCREATE INDEX CONCURRENTLY users_email ON users (email);\n\n-- +migrate Down notransaction\nDROP INDEX CONCURRENTLY users_email;\n")},
-	}
-	source := &migrasql.FSMigrationSource{FileSystem: files}
-	migrations, err := source.Load()
-	if err != nil {
-		log.Fatal(err)
-	}
-	for _, warning := range migrasql.CheckPostgres(migrations) {
-		fmt.Println(warning)
-	}
-	// Output:
-	// 002_users_email.sql up statement 1 on line 2: CREATE INDEX CONCURRENTLY cannot run inside a transaction block on PostgreSQL, add notransaction to the "+migrate Up" directive
-}

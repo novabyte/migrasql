@@ -12,23 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package migrasql
+package pgcheck
 
 import (
 	"fmt"
 	"slices"
 	"strings"
 
+	"github.com/novabyte/migrasql"
 	"github.com/novabyte/migrasql/internal/parse"
 )
 
-// Warning is a likely problem with a statement in a migration, found without
-// a database by a check such as CheckPostgres.
+// Warning is a likely problem with a statement in a migration, found by Check
+// without a database.
 type Warning struct {
 	// ID is the ID of the migration.
 	ID string
 	// Direction is the section of the migration the statement is in.
-	Direction MigrationDirection
+	Direction migrasql.MigrationDirection
 	// Statement is the position of the statement in its section, counting
 	// from 1.
 	Statement int
@@ -50,17 +51,17 @@ func (w Warning) String() string {
 	return fmt.Sprintf("%s %s %s: %s", w.ID, w.Direction, location, w.Message)
 }
 
-// CheckPostgres reports statements which PostgreSQL refuses to run inside a
-// transaction block, such as CREATE INDEX CONCURRENTLY or VACUUM, in a
-// section of a migration which runs in a transaction, so the migration would
-// fail when it is applied or rolled back. Adding notransaction to the
-// section's directive fixes each one. Warnings are returned in the order of
-// migrations, with Up before Down. Call it in a test to catch these before a
-// migration reaches a database:
+// Check reports statements which PostgreSQL refuses to run inside a
+// transaction block, such as CREATE INDEX CONCURRENTLY or VACUUM, in a section
+// of a migration which runs in a transaction, so the migration would fail when
+// it is applied or rolled back. Adding notransaction to the section's
+// directive fixes each one. Warnings are returned in the order of migrations,
+// with Up before Down. Call it in a test to catch these before a migration
+// reaches a database:
 //
 //	migrations, err := source.Load()
 //	...
-//	for _, warning := range migrasql.CheckPostgres(migrations) {
+//	for _, warning := range pgcheck.Check(migrations) {
 //		t.Error(warning)
 //	}
 //
@@ -68,22 +69,22 @@ func (w Warning) String() string {
 // exhaustive: it cannot see statements run by a DO block or a function, or
 // ones which are only refused for some objects, such as REINDEX TABLE of a
 // partitioned table.
-func CheckPostgres(migrations []*Migration) []Warning {
+func Check(migrations []*migrasql.Migration) []Warning {
 	var warnings []Warning
 	for _, migration := range migrations {
 		if migration == nil {
 			continue
 		}
-		for _, direction := range []MigrationDirection{Up, Down} {
+		for _, direction := range []migrasql.MigrationDirection{migrasql.Up, migrasql.Down} {
 			statements, noTransaction := migration.UpStatements, migration.NoTransactionUp
-			if direction == Down {
+			if direction == migrasql.Down {
 				statements, noTransaction = migration.DownStatements, migration.NoTransactionDown
 			}
 			if noTransaction {
 				continue
 			}
 			for i, statement := range statements {
-				command := postgresNoTransactionCommand(statement)
+				command := noTransactionCommand(statement)
 				if command == "" {
 					continue
 				}
@@ -91,7 +92,7 @@ func CheckPostgres(migrations []*Migration) []Warning {
 					ID:        migration.ID,
 					Direction: direction,
 					Statement: i + 1,
-					Line:      migration.statementLine(direction, i),
+					Line:      migration.StatementLine(direction, i),
 					SQL:       statement,
 					Message:   fmt.Sprintf("%s cannot run inside a transaction block on PostgreSQL, add notransaction to the \"+migrate %s\" directive", command, directiveName(direction)),
 				})
@@ -101,18 +102,17 @@ func CheckPostgres(migrations []*Migration) []Warning {
 	return warnings
 }
 
-func directiveName(direction MigrationDirection) string {
-	if direction == Down {
+func directiveName(direction migrasql.MigrationDirection) string {
+	if direction == migrasql.Down {
 		return "Down"
 	}
 	return "Up"
 }
 
-// postgresNoTransactionCommand returns the name of the command if PostgreSQL
-// refuses to run the statement inside a transaction block, or "" otherwise.
-// The rules follow the calls to PreventInTransactionBlock in the PostgreSQL
-// server.
-func postgresNoTransactionCommand(statement string) string {
+// noTransactionCommand returns the name of the command if PostgreSQL refuses
+// to run the statement inside a transaction block, or "" otherwise. The rules
+// follow the calls to PreventInTransactionBlock in the PostgreSQL server.
+func noTransactionCommand(statement string) string {
 	top, all := statementWords(statement)
 	at := func(i int, want ...string) bool {
 		return i+len(want) <= len(top) && slices.Equal(top[i:i+len(want)], want)

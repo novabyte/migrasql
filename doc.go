@@ -19,9 +19,9 @@ database, records each one in a history table, and can report their Status,
 Plan what would run, roll them back or Mark them as applied without running
 them. Use Migrator.Lock with PostgresLock or MySQLLock so that concurrent
 migrators wait for each other if needed, or AutoLock to have the database
-asked which of them applies. CheckPostgres finds statements which
-PostgreSQL won't run inside a transaction, without a database, for example in
-a test.
+asked which of them applies. Package github.com/novabyte/migrasql/pgcheck
+finds statements which PostgreSQL won't run inside a transaction, without a
+database, for example in a test.
 
 Package github.com/novabyte/migrasql/cli provides the same as a command line
 tool, and github.com/novabyte/migrasql/cmd/migrasql builds it with the pgx

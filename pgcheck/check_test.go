@@ -12,14 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package migrasql
+package pgcheck
 
 import (
 	"slices"
 	"testing"
+	"testing/fstest"
+
+	"github.com/novabyte/migrasql"
 )
 
-func TestPostgresNoTransactionCommand(t *testing.T) {
+func TestNoTransactionCommand(t *testing.T) {
 	cases := []struct {
 		name      string
 		statement string
@@ -78,62 +81,40 @@ func TestPostgresNoTransactionCommand(t *testing.T) {
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := postgresNoTransactionCommand(tt.statement); got != tt.want {
-				t.Errorf("postgresNoTransactionCommand(%q) = %q, want %q", tt.statement, got, tt.want)
+			if got := noTransactionCommand(tt.statement); got != tt.want {
+				t.Errorf("noTransactionCommand(%q) = %q, want %q", tt.statement, got, tt.want)
 			}
 		})
 	}
 }
 
-func TestCheckPostgres(t *testing.T) {
-	fromFile, err := parseMigration("001_index.sql", "-- +migrate Up\nCREATE TABLE t (a int);\n\nCREATE INDEX CONCURRENTLY i ON t (a);\n-- +migrate Down\nDROP INDEX CONCURRENTLY i;\nDROP TABLE t;\n")
+func TestCheck(t *testing.T) {
+	source := &migrasql.FSMigrationSource{FileSystem: fstest.MapFS{
+		"001_index.sql": {Data: []byte("-- +migrate Up\nCREATE TABLE t (a int);\n\nCREATE INDEX CONCURRENTLY i ON t (a);\n-- +migrate Down\nDROP INDEX CONCURRENTLY i;\nDROP TABLE t;\n")},
+		"002_index.sql": {Data: []byte("-- +migrate Up notransaction\nCREATE INDEX CONCURRENTLY j ON t (a);\n-- +migrate Down\nDROP INDEX CONCURRENTLY j;\n")},
+	}}
+	migrations, err := source.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	notransaction, err := parseMigration("002_index.sql", "-- +migrate Up notransaction\nCREATE INDEX CONCURRENTLY j ON t (a);\n-- +migrate Down\nDROP INDEX CONCURRENTLY j;\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	migrations := []*Migration{
-		fromFile,
-		notransaction,
+	migrations = append(migrations,
 		nil,
-		{ID: "003_vacuum.sql", UpStatements: []string{"SELECT 1", "vacuum analyze t"}},
-		{ID: "004_clean.sql", UpStatements: []string{"CREATE TABLE u (a int)"}, DownStatements: []string{"DROP TABLE u"}},
-	}
+		&migrasql.Migration{ID: "003_vacuum.sql", UpStatements: []string{"SELECT 1", "vacuum analyze t"}},
+		&migrasql.Migration{ID: "004_clean.sql", UpStatements: []string{"CREATE TABLE u (a int)"}, DownStatements: []string{"DROP TABLE u"}},
+	)
 
 	want := []Warning{
-		{ID: "001_index.sql", Direction: Up, Statement: 2, Line: 4, SQL: "CREATE INDEX CONCURRENTLY i ON t (a)", Message: `CREATE INDEX CONCURRENTLY cannot run inside a transaction block on PostgreSQL, add notransaction to the "+migrate Up" directive`},
-		{ID: "001_index.sql", Direction: Down, Statement: 1, Line: 6, SQL: "DROP INDEX CONCURRENTLY i", Message: `DROP INDEX CONCURRENTLY cannot run inside a transaction block on PostgreSQL, add notransaction to the "+migrate Down" directive`},
-		{ID: "002_index.sql", Direction: Down, Statement: 1, Line: 4, SQL: "DROP INDEX CONCURRENTLY j", Message: `DROP INDEX CONCURRENTLY cannot run inside a transaction block on PostgreSQL, add notransaction to the "+migrate Down" directive`},
-		{ID: "003_vacuum.sql", Direction: Up, Statement: 2, SQL: "vacuum analyze t", Message: `VACUUM cannot run inside a transaction block on PostgreSQL, add notransaction to the "+migrate Up" directive`},
+		{ID: "001_index.sql", Direction: migrasql.Up, Statement: 2, Line: 4, SQL: "CREATE INDEX CONCURRENTLY i ON t (a)", Message: `CREATE INDEX CONCURRENTLY cannot run inside a transaction block on PostgreSQL, add notransaction to the "+migrate Up" directive`},
+		{ID: "001_index.sql", Direction: migrasql.Down, Statement: 1, Line: 6, SQL: "DROP INDEX CONCURRENTLY i", Message: `DROP INDEX CONCURRENTLY cannot run inside a transaction block on PostgreSQL, add notransaction to the "+migrate Down" directive`},
+		{ID: "002_index.sql", Direction: migrasql.Down, Statement: 1, Line: 4, SQL: "DROP INDEX CONCURRENTLY j", Message: `DROP INDEX CONCURRENTLY cannot run inside a transaction block on PostgreSQL, add notransaction to the "+migrate Down" directive`},
+		{ID: "003_vacuum.sql", Direction: migrasql.Up, Statement: 2, SQL: "vacuum analyze t", Message: `VACUUM cannot run inside a transaction block on PostgreSQL, add notransaction to the "+migrate Up" directive`},
 	}
-	got := CheckPostgres(migrations)
+	got := Check(migrations)
 	if !slices.Equal(got, want) {
-		t.Errorf("CheckPostgres() =\n%q\nwant\n%q", got, want)
+		t.Errorf("Check() =\n%q\nwant\n%q", got, want)
 	}
 
-	if CheckPostgres(nil) != nil {
-		t.Error("CheckPostgres(nil) is not nil")
-	}
-}
-
-func TestWarningString(t *testing.T) {
-	cases := []struct {
-		warning Warning
-		want    string
-	}{
-		{
-			warning: Warning{ID: "001_a.sql", Direction: Down, Statement: 2, Line: 7, Message: "bad"},
-			want:    "001_a.sql down statement 2 on line 7: bad",
-		}, {
-			warning: Warning{ID: "001_a.sql", Direction: Up, Statement: 1, Message: "bad"},
-			want:    "001_a.sql up statement 1: bad",
-		},
-	}
-	for _, tt := range cases {
-		if got := tt.warning.String(); got != tt.want {
-			t.Errorf("String() = %q, want %q", got, tt.want)
-		}
+	if Check(nil) != nil {
+		t.Error("Check(nil) is not nil")
 	}
 }

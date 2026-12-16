@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/novabyte/migrasql"
+	"github.com/novabyte/migrasql/pgcheck"
 )
 
 // Exit statuses returned by Run.
@@ -949,9 +950,9 @@ func (r *runner) validateCommand(*flag.FlagSet) func(context.Context, []string) 
 		if e == engineUnknown {
 			e = engineOfDriver(r.cfg.driver)
 		}
-		var warnings []migrasql.Warning
+		var warnings []pgcheck.Warning
 		if e == engineUnknown || e == enginePostgres {
-			warnings = migrasql.CheckPostgres(migrations)
+			warnings = pgcheck.Check(migrations)
 		}
 		for _, warning := range warnings {
 			fmt.Fprintf(r.stderr, "warning: %s: %s\n", warning, abbreviate(warning.SQL))

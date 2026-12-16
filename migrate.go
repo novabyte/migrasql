@@ -83,14 +83,16 @@ func (m *Migration) Checksum() string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// statementLine returns the source line of a statement, or zero when it is
-// not known.
-func (m *Migration) statementLine(direction MigrationDirection, index int) int {
+// StatementLine returns the line in the migration's file of the statement at
+// index, counting from zero, in UpStatements or DownStatements as direction
+// chooses. It returns zero when the line is not known, such as for a migration
+// which was not read from a file.
+func (m *Migration) StatementLine(direction MigrationDirection, index int) int {
 	lines := m.upLines
 	if direction == Down {
 		lines = m.downLines
 	}
-	if index < len(lines) {
+	if index >= 0 && index < len(lines) {
 		return lines[index]
 	}
 	return 0

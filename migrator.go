@@ -705,7 +705,7 @@ func (m *Migrator) run(ctx context.Context, s *session, migration *Migration, di
 
 	execAll := func(exec execer) error {
 		for i, statement := range statements {
-			line := migration.statementLine(direction, i)
+			line := migration.StatementLine(direction, i)
 			start := time.Now()
 			if _, err := exec.ExecContext(ctx, statement); err != nil {
 				location := fmt.Sprintf("statement %d of %d", i+1, len(statements))
