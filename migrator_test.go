@@ -15,6 +15,8 @@
 package migrasql
 
 import (
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -55,6 +57,7 @@ func TestMigratorPlan(t *testing.T) {
 		opts            ExecOptions
 		wantIDs         []string
 		wantErr         string
+		wantIs          error
 	}{
 		{
 			name:      "up from empty",
@@ -98,13 +101,15 @@ func TestMigratorPlan(t *testing.T) {
 			name:      "up out of order",
 			applied:   []string{"0001_a", "0003_c"},
 			direction: Up,
-			wantErr:   `pending migration "0002_b" sorts before applied migration "0003_c"`,
+			wantErr:   `pending migration "0002_b" is out of order, it sorts before applied migration "0003_c"; set AllowOutOfOrder`,
+			wantIs:    ErrOutOfOrder,
 		}, {
 			name:      "up out of order with max",
 			applied:   []string{"0001_a", "0003_c"},
 			direction: Up,
 			opts:      ExecOptions{Max: 1},
-			wantErr:   `pending migration "0002_b" sorts before applied migration "0003_c"`,
+			wantErr:   `pending migration "0002_b" is out of order, it sorts before applied migration "0003_c"; set AllowOutOfOrder`,
+			wantIs:    ErrOutOfOrder,
 		}, {
 			name:      "up out of order outside the target",
 			applied:   []string{"0001_a", "0003_c"},
@@ -120,7 +125,8 @@ func TestMigratorPlan(t *testing.T) {
 			name:      "up with missing migration",
 			applied:   []string{"0000_gone", "0001_a"},
 			direction: Up,
-			wantErr:   `applied migration "0000_gone" is not in the source`,
+			wantErr:   `applied migration "0000_gone" is not in the source, set AllowMissing`,
+			wantIs:    ErrMissing,
 		}, {
 			name:         "up with missing migration allowed",
 			applied:      []string{"0000_gone", "0001_a"},
@@ -211,6 +217,7 @@ func TestMigratorPlan(t *testing.T) {
 			allowMissing: true,
 			direction:    Down,
 			wantErr:      `applied migration "0009_gone" is not in the source, so it cannot be rolled back`,
+			wantIs:       ErrMissing,
 		}, {
 			name:         "down stops before missing migration",
 			applied:      []string{"0000_gone", "0001_a"},
@@ -224,6 +231,7 @@ func TestMigratorPlan(t *testing.T) {
 			withoutDown: "0002_b",
 			direction:   Down,
 			wantErr:     `migration "0002_b" has no Down statements, set AllowNoDown`,
+			wantIs:      ErrNoDown,
 		}, {
 			name:        "down without down statements allowed",
 			applied:     []string{"0001_a", "0002_b"},
@@ -263,7 +271,8 @@ func TestMigratorPlan(t *testing.T) {
 			changed:       []string{"0001_a"},
 			rejectChanged: true,
 			direction:     Up,
-			wantErr:       `applied migration "0001_a" was changed after it was applied`,
+			wantErr:       `applied migration "0001_a" was changed after being applied, its Up statements`,
+			wantIs:        ErrChanged,
 		}, {
 			name:          "up with nothing pending and changed migration rejected",
 			applied:       []string{"0001_a", "0002_b", "0003_c"},
@@ -271,6 +280,7 @@ func TestMigratorPlan(t *testing.T) {
 			rejectChanged: true,
 			direction:     Up,
 			wantErr:       `applied migration "0003_c" was changed`,
+			wantIs:        ErrChanged,
 		}, {
 			name:          "down with changed migration rejected",
 			applied:       []string{"0001_a", "0002_b"},
@@ -279,13 +289,15 @@ func TestMigratorPlan(t *testing.T) {
 			direction:     Down,
 			opts:          ExecOptions{Max: 1},
 			wantErr:       `applied migration "0001_a" was changed`,
+			wantIs:        ErrChanged,
 		}, {
 			name:          "several changed migrations rejected",
 			applied:       []string{"0001_a", "0002_b"},
 			changed:       []string{"0002_b", "0001_a"},
 			rejectChanged: true,
 			direction:     Up,
-			wantErr:       `applied migrations "0001_a", "0002_b" were changed after they were applied`,
+			wantErr:       `applied migrations "0001_a", "0002_b" were changed after being applied, their Up statements`,
+			wantIs:        ErrChanged,
 		}, {
 			name:          "mark ignores reject changed",
 			applied:       []string{"0001_a", "0002_b"},
@@ -328,6 +340,11 @@ func TestMigratorPlan(t *testing.T) {
 				}
 				if !strings.Contains(err.Error(), tt.wantErr) {
 					t.Errorf("plan() error = %q, want it to contain %q", err, tt.wantErr)
+				}
+				for _, sentinel := range []error{ErrChanged, ErrMissing, ErrOutOfOrder, ErrNoDown} {
+					if errors.Is(err, sentinel) != (sentinel == tt.wantIs) {
+						t.Errorf("errors.Is(%q, %q) = %t, want %t", err, sentinel, errors.Is(err, sentinel), sentinel == tt.wantIs)
+					}
 				}
 				return
 			}
@@ -534,26 +551,27 @@ func TestAppliedTimeScan(t *testing.T) {
 	}
 }
 
-func TestMigrationStateString(t *testing.T) {
-	for state, want := range map[MigrationState]string{Pending: "pending", Applied: "applied", Missing: "missing"} {
-		if got := state.String(); got != want {
-			t.Errorf("%d.String() = %q, want %q", int(state), got, want)
-		}
+func TestString(t *testing.T) {
+	cases := []struct {
+		name  string
+		value fmt.Stringer
+		want  string
+	}{
+		{name: "up", value: Up, want: "up"},
+		{name: "down", value: Down, want: "down"},
+		{name: "unknown direction", value: MigrationDirection(7), want: "MigrationDirection(7)"},
+		{name: "pending", value: Pending, want: "pending"},
+		{name: "applied", value: Applied, want: "applied"},
+		{name: "missing", value: Missing, want: "missing"},
+		{name: "unknown state", value: MigrationState(-1), want: "MigrationState(-1)"},
+		{name: "lock waiting", value: EventLockWaiting, want: "lock waiting"},
+		{name: "unknown event kind", value: EventKind(99), want: "EventKind(99)"},
 	}
-}
-
-func TestEventKindString(t *testing.T) {
-	for kind, want := range map[EventKind]string{
-		EventStarted:     "started",
-		EventCompleted:   "completed",
-		EventFailed:      "failed",
-		EventChanged:     "changed",
-		EventLockWaiting: "lock waiting",
-		EventLocked:      "locked",
-		EventStatement:   "statement",
-	} {
-		if got := kind.String(); got != want {
-			t.Errorf("%d.String() = %q, want %q", int(kind), got, want)
-		}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.value.String(); got != tt.want {
+				t.Errorf("String() = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

@@ -39,6 +39,25 @@ const maxNameLength = 63
 // limit in case the database stops responding.
 const unlockTimeout = 30 * time.Second
 
+// Errors which Plan, Exec and Mark wrap when they refuse to choose migrations,
+// so a caller can tell the reasons apart with errors.Is. The errors returned
+// also name the migrations, and the Migrator field which allows them where
+// there is one.
+var (
+	// ErrChanged means an applied migration's Up statements no longer match
+	// the checksum recorded when it was applied, and RejectChanged is set.
+	ErrChanged = errors.New("changed after being applied")
+	// ErrMissing means an applied migration is not in the source, and
+	// either AllowMissing is not set or Down would have to roll it back.
+	ErrMissing = errors.New("not in the source")
+	// ErrOutOfOrder means a pending migration sorts before an applied one,
+	// and AllowOutOfOrder is not set.
+	ErrOutOfOrder = errors.New("out of order")
+	// ErrNoDown means Down would roll back a migration which has no Down
+	// statements, and AllowNoDown is not set.
+	ErrNoDown = errors.New("no Down statements")
+)
+
 // Migrator runs migrations from a source against a database and records the
 // migrations which are applied in a history table.
 //
@@ -593,7 +612,7 @@ func (m *Migrator) plan(s *session, direction MigrationDirection, opts ExecOptio
 	if !m.AllowMissing {
 		for _, id := range slices.Sorted(slices.Values(appliedIDs)) {
 			if byID[id] == nil {
-				return nil, fmt.Errorf("migrasql: applied migration %q is not in the source, set AllowMissing to ignore it", id)
+				return nil, fmt.Errorf("migrasql: applied migration %q is %w, set AllowMissing to ignore it", id, ErrMissing)
 			}
 		}
 	}
@@ -606,9 +625,9 @@ func (m *Migrator) plan(s *session, direction MigrationDirection, opts ExecOptio
 		}
 		switch {
 		case len(changed) == 1:
-			return nil, fmt.Errorf("migrasql: applied migration %s was changed after it was applied, its Up statements no longer match the recorded checksum; restore it, or unset RejectChanged to only warn", changed[0])
+			return nil, fmt.Errorf("migrasql: applied migration %s was %w, its Up statements no longer match the recorded checksum; restore it, or unset RejectChanged to only warn", changed[0], ErrChanged)
 		case len(changed) > 1:
-			return nil, fmt.Errorf("migrasql: applied migrations %s were changed after they were applied, their Up statements no longer match the recorded checksums; restore them, or unset RejectChanged to only warn", strings.Join(changed, ", "))
+			return nil, fmt.Errorf("migrasql: applied migrations %s were %w, their Up statements no longer match the recorded checksums; restore them, or unset RejectChanged to only warn", strings.Join(changed, ", "), ErrChanged)
 		}
 	}
 
@@ -638,7 +657,7 @@ func (m *Migrator) plan(s *session, direction MigrationDirection, opts ExecOptio
 			}
 			for _, migration := range planned {
 				if migration.ID < lastApplied {
-					return nil, fmt.Errorf("migrasql: pending migration %q sorts before applied migration %q, set AllowOutOfOrder to apply it", migration.ID, lastApplied)
+					return nil, fmt.Errorf("migrasql: pending migration %q is %w, it sorts before applied migration %q; set AllowOutOfOrder to apply it", migration.ID, ErrOutOfOrder, lastApplied)
 				}
 			}
 		}
@@ -654,10 +673,10 @@ func (m *Migrator) plan(s *session, direction MigrationDirection, opts ExecOptio
 			}
 			migration := byID[id]
 			if migration == nil {
-				return nil, fmt.Errorf("migrasql: applied migration %q is not in the source, so it cannot be rolled back", id)
+				return nil, fmt.Errorf("migrasql: applied migration %q is %w, so it cannot be rolled back", id, ErrMissing)
 			}
 			if !mark && !m.AllowNoDown && len(migration.DownStatements) == 0 {
-				return nil, fmt.Errorf("migrasql: migration %q has no Down statements, set AllowNoDown to only remove it from the history table", id)
+				return nil, fmt.Errorf("migrasql: migration %q has %w, set AllowNoDown to only remove it from the history table", id, ErrNoDown)
 			}
 			planned = append(planned, migration)
 		}

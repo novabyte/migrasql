@@ -990,7 +990,7 @@ func TestRejectChanged(t *testing.T) {
 	history := func() *pgxmock.Rows {
 		return pgxmock.NewRows(historyCol).AddRow("0001_a", appliedAt(testNow), "edited")
 	}
-	const wantErr = `applied migration "0001_a" was changed after it was applied`
+	const wantErr = `applied migration "0001_a" was changed after being applied`
 	newMigrator := func(db *sql.DB, events *[]string) *migrasql.Migrator {
 		migrator := migratorFor(db, migrasql.PostgresLock, testMigrations())
 		migrator.RejectChanged = true
@@ -1007,7 +1007,7 @@ func TestRejectChanged(t *testing.T) {
 
 		var events []string
 		done, err := newMigrator(db, &events).Exec(t.Context(), migrasql.Up, migrasql.ExecOptions{})
-		if err == nil || !strings.Contains(err.Error(), wantErr) {
+		if !errors.Is(err, migrasql.ErrChanged) || !strings.Contains(err.Error(), wantErr) {
 			t.Fatalf("Exec() error = %v, want %q", err, wantErr)
 		}
 		if want := []string{"lock waiting", "locked"}; len(done) != 0 || !slices.Equal(events, want) {
