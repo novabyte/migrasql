@@ -7,7 +7,7 @@ tasks:
         -   task: fmt
         -   task: vet
         -   task: test
-        precondition:
+        preconditions:
         -   sh: 'go version'
             msg: 'Go compiler must be installed, and on the system path.'
 
@@ -15,7 +15,7 @@ tasks:
         desc: "Report Go files which need gofmt."
         cmds:
         - test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
-        precondition:
+        preconditions:
         -   sh: 'go version'
             msg: 'Go compiler must be installed, and on the system path.'
 
@@ -25,7 +25,7 @@ tasks:
         - go vet ./...
         - cd tests && go vet ./...
         - cd cmd/migrasql && go vet ./...
-        precondition:
+        preconditions:
         -   sh: 'go version'
             msg: 'Go compiler must be installed, and on the system path.'
 
@@ -34,7 +34,7 @@ tasks:
         cmds:
         - go test -race -timeout 5m ./...
         - cd tests && go test -race -timeout 5m ./...
-        precondition:
+        preconditions:
         -   sh: 'go version'
             msg: 'Go compiler must be installed, and on the system path.'
 
@@ -42,7 +42,7 @@ tasks:
         desc: "Fuzz the SQL parser."
         cmds:
         - go test -run '^$' -fuzz FuzzParse -fuzztime {{ .FUZZTIME }} ./internal/parse
-        precondition:
+        preconditions:
         -   sh: 'go version'
             msg: 'Go compiler must be installed, and on the system path.'
         vars:
@@ -53,6 +53,6 @@ tasks:
         cmds:
         - go build -o ../../bin/migrasql .
         dir: 'cmd/migrasql'
-        precondition:
+        preconditions:
         -   sh: 'go version'
             msg: 'Go compiler must be installed, and on the system path.'
