@@ -209,23 +209,21 @@ func parseMigration(id, input string) (*Migration, error) {
 	directiveLines := make(map[string]int, 2)
 	for _, statement := range statements {
 		for _, comment := range statement.Comments {
-			directive, _, notransaction, skipped, err := parse.ParseDirective(comment.Val)
-			if err != nil {
-				return nil, fmt.Errorf("migrasql: %s: %w on line %d", id, err, comment.Line)
-			}
-			if skipped || directive == "StatementBegin" || directive == "StatementEnd" {
+			// Parse has already rejected malformed directives here.
+			directive, ok, _ := parse.ParseDirective(comment.Val)
+			if !ok || directive.Name == "StatementBegin" || directive.Name == "StatementEnd" {
 				continue
 			}
-			if line, ok := directiveLines[directive]; ok {
-				return nil, fmt.Errorf("migrasql: %s: duplicate %q directive on line %d, first seen on line %d", id, directive, comment.Line, line)
+			if line, seen := directiveLines[directive.Name]; seen {
+				return nil, fmt.Errorf("migrasql: %s: duplicate %q directive on line %d, first seen on line %d", id, directive.Name, comment.Line, line)
 			}
-			directiveLines[directive] = comment.Line
-			switch directive {
+			directiveLines[directive.Name] = comment.Line
+			switch directive.Name {
 			case "Up":
-				migration.NoTransactionUp = notransaction
+				migration.NoTransactionUp = directive.NoTransaction
 				current, currentLines = &migration.UpStatements, &migration.upLines
 			case "Down":
-				migration.NoTransactionDown = notransaction
+				migration.NoTransactionDown = directive.NoTransaction
 				current, currentLines = &migration.DownStatements, &migration.downLines
 			}
 		}
@@ -237,7 +235,7 @@ func parseMigration(id, input string) (*Migration, error) {
 			if token.Type != parse.Comment {
 				continue
 			}
-			if _, _, _, skipped, _ := parse.ParseDirective(token.Val); !skipped {
+			if _, ok, err := parse.ParseDirective(token.Val); ok || err != nil {
 				return nil, fmt.Errorf("migrasql: %s: directive inside a statement on line %d, is the previous statement missing a ';'?", id, token.Line)
 			}
 		}

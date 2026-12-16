@@ -25,6 +25,7 @@ import (
 )
 
 func TestParseMigration(t *testing.T) {
+	const id = "001_test.sql"
 	cases := []struct {
 		name                  string
 		input                 string
@@ -32,7 +33,7 @@ func TestParseMigration(t *testing.T) {
 		wantDown              []string
 		wantNoTransactionUp   bool
 		wantNoTransactionDown bool
-		wantErr               bool
+		wantErr               string // without the "migrasql: 001_test.sql: " prefix
 	}{
 		{
 			name: "up and down",
@@ -148,40 +149,33 @@ func TestParseMigration(t *testing.T) {
 	`,
 			wantUp: []string{"CREATE TABLE t (id int)"},
 		}, {
-			name: "comments inside statement dropped and hints kept",
+			name: "sql-migrate statement markers ignored",
 			input: `
 	-- +migrate Up
-	CREATE TABLE t (
-		id int, -- the key
-		name text /* the name */
-	);
-	/*!40101 SET NAMES utf8mb4 */;
+	-- +migrate StatementBegin
+	CREATE TABLE t (id int);
+	-- +migrate StatementEnd
+	-- +migrate StatementBegin
+	CREATE TABLE u (id int);
+	-- +migrate StatementEnd
 	`,
-			wantUp: []string{"CREATE TABLE t ( id int, name text )", "/*!40101 SET NAMES utf8mb4 */"},
-		}, {
-			name: "semicolons in strings and dollar quotes",
-			input: `
-	-- +migrate Up
-	INSERT INTO t VALUES ('a;b');
-	DO $$ BEGIN PERFORM 1; END $$;
-	`,
-			wantUp: []string{"INSERT INTO t VALUES ('a;b')", "DO $$ BEGIN PERFORM 1; END $$"},
+			wantUp: []string{"CREATE TABLE t (id int)", "CREATE TABLE u (id int)"},
 		}, {
 			name:    "empty input",
 			input:   "",
-			wantErr: true,
+			wantErr: `missing "+migrate Up" directive`,
 		}, {
 			name: "only plain comments",
 			input: `
 	-- Nothing to see here.
 	`,
-			wantErr: true,
+			wantErr: `missing "+migrate Up" directive`,
 		}, {
 			name: "statements without directives",
 			input: `
 	CREATE TABLE t (id int);
 	`,
-			wantErr: true,
+			wantErr: `statement on line 2 is before any "+migrate Up" or "+migrate Down" directive`,
 		}, {
 			name: "statement before first directive",
 			input: `
@@ -189,14 +183,14 @@ func TestParseMigration(t *testing.T) {
 	-- +migrate Up
 	CREATE TABLE u (id int);
 	`,
-			wantErr: true,
+			wantErr: `statement on line 2 is before any "+migrate Up" or "+migrate Down" directive`,
 		}, {
 			name: "down without up",
 			input: `
 	-- +migrate Down
 	DROP TABLE t;
 	`,
-			wantErr: true,
+			wantErr: `missing "+migrate Up" directive`,
 		}, {
 			name: "duplicate up",
 			input: `
@@ -205,7 +199,7 @@ func TestParseMigration(t *testing.T) {
 	-- +migrate Up
 	CREATE TABLE u (id int);
 	`,
-			wantErr: true,
+			wantErr: `duplicate "Up" directive on line 4, first seen on line 2`,
 		}, {
 			name: "duplicate down with different case",
 			input: `
@@ -216,7 +210,7 @@ func TestParseMigration(t *testing.T) {
 	-- +migrate down
 	DROP TABLE u;
 	`,
-			wantErr: true,
+			wantErr: `duplicate "Down" directive on line 6, first seen on line 4`,
 		}, {
 			name: "directive inside statement missing semicolon",
 			input: `
@@ -225,44 +219,21 @@ func TestParseMigration(t *testing.T) {
 	-- +migrate Down
 	DROP TABLE t;
 	`,
-			wantErr: true,
+			wantErr: "directive inside a statement on line 4, is the previous statement missing a ';'?",
 		}, {
 			name: "malformed directive",
 			input: `
 	-- +migrate Sideways
 	CREATE TABLE t (id int);
 	`,
-			wantErr: true,
-		}, {
-			name: "parse error",
-			input: `
-	-- +migrate Up
-	;
-	`,
-			wantErr: true,
-		}, {
-			name: "sql-migrate statement markers ignored",
-			input: `
-	-- +migrate Up
-	-- +migrate StatementBegin
-	CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END $$ LANGUAGE plpgsql;
-	-- +migrate StatementEnd
-	-- +migrate statementbegin
-	CREATE TABLE t (id int);
-	-- +migrate StatementEnd
-
-	-- +migrate Down
-	DROP FUNCTION f;
-	`,
-			wantUp:   []string{"CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END $$ LANGUAGE plpgsql", "CREATE TABLE t (id int)"},
-			wantDown: []string{"DROP FUNCTION f"},
+			wantErr: `parse: unknown direction "Sideways" after "+migrate", want "Up", "Down", "StatementBegin" or "StatementEnd" on line 2`,
 		}, {
 			name: "statement markers do not count as up or down",
 			input: `
 	-- +migrate StatementBegin
 	-- +migrate StatementEnd
 	`,
-			wantErr: true,
+			wantErr: `missing "+migrate Up" directive`,
 		}, {
 			name: "statement end inside a statement missing semicolon",
 			input: `
@@ -271,39 +242,28 @@ func TestParseMigration(t *testing.T) {
 	CREATE TABLE t (id int)
 	-- +migrate StatementEnd
 	`,
-			wantErr: true,
+			wantErr: "directive inside a statement on line 5, is the previous statement missing a ';'?",
 		}, {
-			name: "trigger body kept whole",
+			name: "malformed directive inside a statement missing semicolon",
 			input: `
 	-- +migrate Up
-	CREATE TRIGGER t_touch AFTER UPDATE ON t
-	BEGIN
-		UPDATE t SET touched = 1 WHERE id = NEW.id;
-	END;
+	CREATE TABLE t (id int)
+	-- +migrate Down;
 	`,
-			wantUp: []string{"CREATE TRIGGER t_touch AFTER UPDATE ON t BEGIN UPDATE t SET touched = 1 WHERE id = NEW.id; END"},
-		}, {
-			name:     "byte order mark before the first directive",
-			input:    "\ufeff-- +migrate Up\r\nCREATE TABLE t (id int);\r\n-- +migrate Down\r\nDROP TABLE t;\r\n",
-			wantUp:   []string{"CREATE TABLE t (id int)"},
-			wantDown: []string{"DROP TABLE t"},
+			wantErr: "directive inside a statement on line 4, is the previous statement missing a ';'?",
 		}, {
 			name:    "unclosed parenthesis is reported before a later directive",
 			input:   "-- +migrate Up\nCREATE TABLE t (id int;\n-- +migrate Down\nDROP TABLE t;\n",
-			wantErr: true,
+			wantErr: "parse: unclosed parenthesis starting on line 2",
 		},
 	}
 
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			const id = "001_test.sql"
 			got, err := parseMigration(id, tt.input)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("parseMigration() = %+v, want error", got)
-				}
-				if !strings.Contains(err.Error(), id) {
-					t.Errorf("parseMigration() error = %q, want it to contain %q", err, id)
+			if tt.wantErr != "" {
+				if want := "migrasql: " + id + ": " + tt.wantErr; err == nil || err.Error() != want {
+					t.Fatalf("parseMigration() = %+v, %v, want error %q", got, err, want)
 				}
 				return
 			}

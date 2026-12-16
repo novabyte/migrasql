@@ -17,149 +17,51 @@ package parse
 import "testing"
 
 func TestParseDirectives(t *testing.T) {
+	const unknown = `, want "Up", "Down", "StatementBegin" or "StatementEnd"`
 	cases := []struct {
-		name              string
-		input             string
-		wantDirective     string
-		wantRemainder     string
-		wantNoTransaction bool
-		wantSkipped       bool
-		wantErr           bool
+		name    string
+		input   string
+		want    Directive
+		wantOK  bool
+		wantErr string
 	}{
-		{
-			name:        "empty comment",
-			input:       "-- ",
-			wantSkipped: true,
-		}, {
-			name:          "plain comment",
-			input:         "-- some comment.",
-			wantRemainder: "some comment.",
-			wantSkipped:   true,
-		}, {
-			name:          "migrate up single comment",
-			input:         "-- +migrate Up",
-			wantDirective: "Up",
-		}, {
-			name:          "migrate up hash comment",
-			input:         "# +migrate Up",
-			wantDirective: "Up",
-		}, {
-			name:          "migrate up single comment without prefix",
-			input:         " +migrate Up",
-			wantDirective: "Up",
-		}, {
-			name:    "migrate missing directive single comment",
-			input:   "-- +migrate",
-			wantErr: true,
-		}, {
-			name:    "migrate unknown directive single comment",
-			input:   "-- +migrate Sideways",
-			wantErr: true,
-		}, {
-			name:    "migrate directive with semicolon",
-			input:   "-- +migrate Down;",
-			wantErr: true,
-		}, {
-			name:              "migrate up notransaction single comment",
-			input:             "-- +migrate Up notransaction",
-			wantDirective:     "Up",
-			wantNoTransaction: true,
-		}, {
-			name:              "migrate up notransaction single comment extra",
-			input:             "-- +migrate Up notransaction some other unrelated text",
-			wantDirective:     "Up",
-			wantRemainder:     "some other unrelated text",
-			wantNoTransaction: true,
-		}, {
-			name:          "migrate up single comment extra",
-			input:         "-- +migrate Up some other unrelated text",
-			wantDirective: "Up",
-			wantRemainder: "some other unrelated text",
-		}, {
-			name:        "empty block comment",
-			input:       "/* */",
-			wantSkipped: true,
-		}, {
-			name:          "migrate up block comment",
-			input:         "/* +migrate Up */",
-			wantDirective: "Up",
-		}, {
-			name:              "migrate up notransaction block comment",
-			input:             "/* +migrate Up notransaction */",
-			wantDirective:     "Up",
-			wantNoTransaction: true,
-		}, {
-			name:          "migrate down single comment",
-			input:         "-- +migrate Down",
-			wantDirective: "Down",
-		}, {
-			name:          "migrate down lowercase single comment",
-			input:         "-- +migrate down",
-			wantDirective: "Down",
-		}, {
-			name:              "migrate down notransaction single comment",
-			input:             "-- +migrate Down notransaction",
-			wantDirective:     "Down",
-			wantNoTransaction: true,
-		}, {
-			name:          "migrate statement begin",
-			input:         "-- +migrate StatementBegin",
-			wantDirective: "StatementBegin",
-		}, {
-			name:          "migrate statement end",
-			input:         "-- +migrate StatementEnd",
-			wantDirective: "StatementEnd",
-		}, {
-			name:          "migrate statement begin lowercase",
-			input:         "-- +migrate statementbegin",
-			wantDirective: "StatementBegin",
-		}, {
-			name:          "migrate statement end uppercase hash comment",
-			input:         "# +migrate STATEMENTEND",
-			wantDirective: "StatementEnd",
-		}, {
-			name:          "migrate statement begin block comment",
-			input:         "/* +migrate StatementBegin */",
-			wantDirective: "StatementBegin",
-		}, {
-			name:          "migrate statement end extra",
-			input:         "-- +migrate StatementEnd  some other text ",
-			wantDirective: "StatementEnd",
-			wantRemainder: "some other text",
-		}, {
-			name:          "migrate statement begin notransaction is not an option",
-			input:         "-- +migrate StatementBegin notransaction",
-			wantDirective: "StatementBegin",
-			wantRemainder: "notransaction",
-		}, {
-			name:    "migrate statement end with semicolon",
-			input:   "-- +migrate StatementEnd;",
-			wantErr: true,
-		},
+		{name: "empty comment", input: "-- "},
+		{name: "plain comment", input: "-- some comment."},
+		{name: "empty block comment", input: "/* */"},
+		{name: "line comment", input: "-- +migrate Up", want: Directive{Name: "Up"}, wantOK: true},
+		{name: "hash comment", input: "# +migrate Down", want: Directive{Name: "Down"}, wantOK: true},
+		{name: "comment without prefix", input: " +migrate Up", want: Directive{Name: "Up"}, wantOK: true},
+		{name: "block comment", input: "/* +migrate Up notransaction */", want: Directive{Name: "Up", NoTransaction: true}, wantOK: true},
+		{name: "block comment without spaces", input: "/*+migrate Down*/", want: Directive{Name: "Down"}, wantOK: true},
+		{name: "direction in any case", input: "-- +migrate down", want: Directive{Name: "Down"}, wantOK: true},
+		{name: "marker in any case", input: "-- +Migrate Up", want: Directive{Name: "Up"}, wantOK: true},
+		{name: "upper case marker with notransaction", input: "# +MIGRATE down notransaction", want: Directive{Name: "Down", NoTransaction: true}, wantOK: true},
+		{name: "upper case marker in a block comment", input: "/*+MIGRATE Down*/", want: Directive{Name: "Down"}, wantOK: true},
+		{name: "notransaction", input: "-- +migrate Down notransaction", want: Directive{Name: "Down", NoTransaction: true}, wantOK: true},
+		{name: "notransaction in any case with trailing text", input: "-- +migrate Up NoTransaction some text", want: Directive{Name: "Up", NoTransaction: true}, wantOK: true},
+		{name: "trailing text", input: "-- +migrate Up some other text", want: Directive{Name: "Up"}, wantOK: true},
+		{name: "statement begin", input: "-- +migrate statementbegin", want: Directive{Name: "StatementBegin"}, wantOK: true},
+		{name: "statement end with trailing text", input: "# +migrate STATEMENTEND some text", want: Directive{Name: "StatementEnd"}, wantOK: true},
+		{name: "statement begin has no notransaction option", input: "-- +migrate StatementBegin notransaction", want: Directive{Name: "StatementBegin"}, wantOK: true},
+		{name: "missing direction", input: "-- +migrate", wantErr: `parse: missing direction after "+migrate"`},
+		{name: "unknown direction", input: "-- +migrate Sideways", wantErr: `parse: unknown direction "Sideways" after "+migrate"` + unknown},
+		{name: "direction with semicolon", input: "-- +migrate StatementEnd;", wantErr: `parse: unknown direction "StatementEnd;" after "+migrate"` + unknown},
+		{name: "prose after a marker in any case", input: "-- +Migrate the data later", wantErr: `parse: unknown direction "the" after "+migrate"` + unknown},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			directive, remainder, notransaction, skipped, err := ParseDirective(tt.input)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("ParseDirective(%q): got nil, want error", tt.input)
+			got, ok, err := ParseDirective(tt.input)
+			if tt.wantErr != "" {
+				if err == nil || err.Error() != tt.wantErr {
+					t.Fatalf("ParseDirective(%q): got error %v, want %q", tt.input, err, tt.wantErr)
 				}
 				return
 			}
 			if err != nil {
 				t.Fatalf("ParseDirective(%q): %v", tt.input, err)
 			}
-			if directive != tt.wantDirective {
-				t.Errorf("got directive %q, want %q", directive, tt.wantDirective)
-			}
-			if remainder != tt.wantRemainder {
-				t.Errorf("got remainder %q, want %q", remainder, tt.wantRemainder)
-			}
-			if notransaction != tt.wantNoTransaction {
-				t.Errorf("got notransaction %t, want %t", notransaction, tt.wantNoTransaction)
-			}
-			if skipped != tt.wantSkipped {
-				t.Errorf("got skipped %t, want %t", skipped, tt.wantSkipped)
+			if got != tt.want || ok != tt.wantOK {
+				t.Errorf("ParseDirective(%q): got %+v, %t, want %+v, %t", tt.input, got, ok, tt.want, tt.wantOK)
 			}
 		})
 	}

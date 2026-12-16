@@ -214,7 +214,7 @@ func Parse(input string) ([]Statement, error) {
 			return statements, fmt.Errorf("parse: %s", t.Val)
 		case Comment:
 			if len(tokens) == 0 {
-				if _, _, _, _, err := ParseDirective(t.Val); err != nil {
+				if _, _, err := ParseDirective(t.Val); err != nil {
 					return statements, fmt.Errorf("%w on line %d", err, t.Line)
 				}
 				comments = append(comments, t)
@@ -543,21 +543,29 @@ const (
 	directiveNoTransaction  = "notransaction"
 )
 
+// Directive is a migration directive read from a comment by ParseDirective.
+type Directive struct {
+	// Name is "Up", "Down", "StatementBegin" or "StatementEnd".
+	Name string
+	// NoTransaction reports whether an Up or Down directive has the
+	// notransaction option.
+	NoTransaction bool
+}
+
 // ParseDirective reads a comment and parses it as a migration directive of the
 // form "+migrate Up|Down [notransaction] [text...]". The comment may be a line
 // comment with or without its leading "--" or "#" (the lexer strips it), or a
-// block comment including its "/*" and "*/" delimiters.
+// block comment including its "/*" and "*/" delimiters. Any text after the
+// directive is ignored.
 //
-// The directive is returned as "Up" or "Down", and remainder holds any text
-// after it. The sql-migrate directives "+migrate StatementBegin" and
-// "+migrate StatementEnd" are also accepted and returned as "StatementBegin"
-// or "StatementEnd", with any text after them in remainder and notransaction
-// always false. They are not needed, because Parse splits routine bodies
-// itself, so callers may ignore them. Directions are matched without regard to
-// case. If the comment is not a directive, skipped is true and remainder holds
-// the trimmed comment text. A comment which starts with "+migrate" but is
-// malformed returns an error.
-func ParseDirective(comment string) (directive, remainder string, notransaction, skipped bool, err error) {
+// The sql-migrate directives "+migrate StatementBegin" and
+// "+migrate StatementEnd" are also accepted, and never have the notransaction
+// option. They are not needed, because Parse splits routine bodies itself, so
+// callers may ignore them. The marker and the directions are matched without
+// regard to case. The bool result is false if the comment is not a directive.
+// A comment which starts with "+migrate", in any case, but is malformed
+// returns an error.
+func ParseDirective(comment string) (Directive, bool, error) {
 	input := comment
 	switch {
 	case strings.HasPrefix(input, "/*"):
@@ -567,34 +575,36 @@ func ParseDirective(comment string) (directive, remainder string, notransaction,
 	case strings.HasPrefix(input, "#"):
 		input = input[len("#"):]
 	}
-	input = strings.TrimSpace(input)
 
 	marker, rest := nextField(input)
-	if marker != directiveMarker {
-		return "", input, false, true, nil
+	if !strings.EqualFold(marker, directiveMarker) {
+		return Directive{}, false, nil
 	}
 
+	var directive Directive
 	direction, rest := nextField(rest)
 	switch {
 	case direction == "":
-		return "", "", false, false, fmt.Errorf("parse: missing direction after %q", directiveMarker)
+		return Directive{}, false, fmt.Errorf("parse: missing direction after %q", directiveMarker)
 	case strings.EqualFold(direction, directiveUp):
-		directive = directiveUp
+		directive.Name = directiveUp
 	case strings.EqualFold(direction, directiveDown):
-		directive = directiveDown
+		directive.Name = directiveDown
 	case strings.EqualFold(direction, directiveStatementBegin):
-		return directiveStatementBegin, strings.TrimSpace(rest), false, false, nil
+		return Directive{Name: directiveStatementBegin}, true, nil
 	case strings.EqualFold(direction, directiveStatementEnd):
-		return directiveStatementEnd, strings.TrimSpace(rest), false, false, nil
+		return Directive{Name: directiveStatementEnd}, true, nil
 	default:
-		return "", "", false, false, fmt.Errorf("parse: unknown direction %q after %q, want %q, %q, %q or %q", direction, directiveMarker, directiveUp, directiveDown, directiveStatementBegin, directiveStatementEnd)
+		return Directive{}, false, fmt.Errorf("parse: unknown direction %q after %q, want %q, %q, %q or %q", direction, directiveMarker, directiveUp, directiveDown, directiveStatementBegin, directiveStatementEnd)
 	}
 
-	if option, optionRest := nextField(rest); strings.EqualFold(option, directiveNoTransaction) {
-		notransaction = true
-		rest = optionRest
-	}
-	return directive, strings.TrimSpace(rest), notransaction, false, nil
+	option, _ := nextField(rest)
+	directive.NoTransaction = strings.EqualFold(option, directiveNoTransaction)
+	return directive, true, nil
+}
+
+func hasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }
 
 func nextField(s string) (field, rest string) {
