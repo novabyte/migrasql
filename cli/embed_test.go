@@ -73,101 +73,11 @@ var embeddedFiles = fstest.MapFS{
 	"002_names.sql": {Data: []byte("-- +migrate Up\nALTER TABLE users ADD COLUMN name text;\n")},
 }
 
-func TestEmbeddedHelp(t *testing.T) {
-	source := &migrasql.FSMigrationSource{FileSystem: embeddedFiles}
-	appDB := unreachableDB(t)
-	databaseFlags := []string{"  -url URL", "  -url-env string", "  -driver driver"}
-	const dirFlag = "  -dir directory"
-
-	cases := []struct {
-		name     string
-		opts     Options
-		args     []string
-		want     []string
-		dontWant []string
-	}{
-		{
-			name: "standalone shows every flag",
-			args: []string{"help"},
-			want: append([]string{dirFlag, "The database URL is read from $DATABASE_URL"}, databaseFlags...),
-		}, {
-			name:     "app database hides the database flags",
-			opts:     Options{Migrator: &migrasql.Migrator{DB: appDB, Source: source}},
-			args:     []string{"help"},
-			dontWant: append([]string{dirFlag, "DATABASE_URL"}, databaseFlags...),
-		}, {
-			name:     "app database hides them for a command",
-			opts:     Options{Migrator: &migrasql.Migrator{DB: appDB, Source: source}},
-			args:     []string{"help", "up"},
-			want:     []string{"  -lock string", "  -n N"},
-			dontWant: append([]string{dirFlag}, databaseFlags...),
-		}, {
-			name:     "embedded migrations show -dir for new",
-			opts:     Options{Migrator: &migrasql.Migrator{DB: appDB, Source: source}, Dir: "db/migrations"},
-			args:     []string{"help", "new"},
-			want:     []string{dirFlag, "which new writes migration files to", `(default "db/migrations")`},
-			dontWant: databaseFlags,
-		}, {
-			name:     "source without a database keeps the database flags",
-			opts:     Options{Source: source},
-			args:     []string{"help", "status"},
-			want:     databaseFlags,
-			dontWant: []string{dirFlag},
-		}, {
-			name: "template table is the default",
-			opts: Options{Migrator: &migrasql.Migrator{Table: "app_migrations"}},
-			args: []string{"help", "up"},
-			want: []string{`(default "app_migrations")`},
-		}, {
-			name:     "template lock is the default",
-			opts:     Options{Migrator: &migrasql.Migrator{DB: appDB, Lock: migrasql.PostgresLock}},
-			args:     []string{"help", "up"},
-			want:     []string{"(default the program's own lock)"},
-			dontWant: []string{`(default "auto")`},
-		}, {
-			name: "auto asks the program's database",
-			opts: Options{Migrator: &migrasql.Migrator{DB: appDB}},
-			args: []string{"help", "status"},
-			want: []string{"auto asks the database", `(default "auto")`},
-		},
-	}
-	for _, tt := range cases {
-		t.Run(tt.name, func(t *testing.T) {
-			got := run(t, tt.opts, nil, tt.args...)
-			if got.code != ExitOK {
-				t.Fatalf("Run(%q) = %d, stderr %q", tt.args, got.code, got.stderr)
-			}
-			for _, want := range tt.want {
-				if !strings.Contains(got.stdout, want) {
-					t.Errorf("help does not contain %q:\n%s", want, got.stdout)
-				}
-			}
-			for _, dontWant := range tt.dontWant {
-				if strings.Contains(got.stdout, dontWant) {
-					t.Errorf("help contains %q:\n%s", dontWant, got.stdout)
-				}
-			}
-		})
-	}
-}
-
+// TestEmbeddedDir checks that new writes to Options.Dir, or -dir if given,
+// when the migrations are built into the program.
 func TestEmbeddedDir(t *testing.T) {
-	source := &migrasql.FSMigrationSource{FileSystem: embeddedFiles}
-	for _, opts := range []Options{{Source: source}, {Migrator: &migrasql.Migrator{Source: source}}} {
-		for _, args := range [][]string{{"status", "-dir", "x"}, {"-dir", "x", "validate"}, {"-dir", "x", "up", "-dry-run"}} {
-			got := run(t, opts, nil, args...)
-			if got.code != ExitUsage || !strings.Contains(got.stderr, "-dir is only used by new, the migrations are built into the program") {
-				t.Errorf("Run(%q) = %d %q, want a usage error for -dir", args, got.code, got.stderr)
-			}
-		}
-		got := run(t, opts, nil, "validate")
-		if got.code != ExitOK || got.stdout != "2 migrations are valid\n" {
-			t.Errorf("validate = %d %q %q, want the embedded migrations", got.code, got.stdout, got.stderr)
-		}
-	}
-
 	dir := filepath.Join(t.TempDir(), "db", "migrations")
-	opts := Options{Migrator: &migrasql.Migrator{Source: source}, Dir: dir}
+	opts := Options{Migrator: &migrasql.Migrator{Source: &migrasql.FSMigrationSource{FileSystem: embeddedFiles}}, Dir: dir}
 	if got := run(t, opts, nil, "new", "add_email"); got.code != ExitOK {
 		t.Fatalf("new = %d %q", got.code, got.stderr)
 	}

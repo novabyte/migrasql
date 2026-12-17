@@ -66,9 +66,11 @@ type Options struct {
 	// Migrator, if set, is the template for the Migrator which commands
 	// use. Its fields are copied, never changed:
 	//   - DB is used unless -url, -url-env or -driver is given, and the
-	//     command never closes it. Those flags are left out of help.
-	//   - Source is used unless Options.Source is set, and -dir is then
-	//     only used by the new command.
+	//     command never closes it.
+	//   - Source, if set, provides the migrations instead of the directory
+	//     named by -dir, for example migrations embedded in the program
+	//     with an embed.FS and migrasql.FSMigrationSource. The new command
+	//     still writes files to -dir, and other commands reject -dir.
 	//   - Table, Schema, the Allow fields and RejectChanged are the
 	//     defaults of their flags.
 	//   - Lock is used unless -lock is given. A nil Lock means the -lock
@@ -76,15 +78,10 @@ type Options struct {
 	//   - OnEvent is called as well as the command's own progress output.
 	//   - ReuseConnection is kept.
 	Migrator *migrasql.Migrator
-	// Source, if set, provides the migrations instead of Migrator.Source or
-	// the directory named by -dir, for example migrations embedded in the
-	// program with an embed.FS and migrasql.FSMigrationSource. The new
-	// command still writes files to -dir, and other commands reject -dir.
-	Source migrasql.MigrationSource
 	// Dir is the default of -dir: the directory which the new command
-	// writes to and, without a Source, the one migrations are read from.
-	// Empty means "migrations". Set it to the directory a program embeds,
-	// so new adds files where the program finds them.
+	// writes to and, without Migrator.Source, the one migrations are read
+	// from. Empty means "migrations". Set it to the directory a program
+	// embeds, so new adds files where the program finds them.
 	Dir string
 	// Open, if set, opens the database instead of sql.Open. It receives
 	// the database/sql driver name and data source name chosen from the
@@ -305,34 +302,23 @@ func (r *runner) parse(args []string) (*invocation, int) {
 // name.
 func (r *runner) globalFlags(fs *flag.FlagSet) {
 	c := &r.cfg
-	dirUsage := "`directory` of migration files"
-	if r.embedded() {
-		dirUsage = "`directory` which new writes migration files to"
-	}
 	tableUsage := "history table `name`"
 	if c.table == "" {
 		tableUsage += " (default " + migrasql.DefaultTable + ")"
 	}
 	fs.StringVar(&c.url, "url", c.url, "database `URL`, such as postgres://user:pass@host/db, mysql://user:pass@host/db or sqlite:path.db (default $"+defaultURLEnv+")")
 	fs.StringVar(&c.urlEnv, "url-env", c.urlEnv, "environment variable which holds the database URL when -url is not given")
-	fs.StringVar(&c.driver, "driver", c.driver, "database/sql `driver` name, chosen from the URL scheme when empty; the URL is passed to it unchanged")
-	fs.StringVar(&c.dir, "dir", c.dir, dirUsage)
+	fs.StringVar(&c.driver, "driver", c.driver, "database/sql `driver` name, chosen from the URL scheme when empty; a postgres, mysql or sqlite URL is converted for it, others are passed to it unchanged")
+	fs.StringVar(&c.dir, "dir", c.dir, "`directory` of migration files")
 	fs.StringVar(&c.table, "table", c.table, tableUsage)
 	fs.StringVar(&c.schema, "schema", c.schema, "`schema` which holds the history table")
-	lockUsage := "lock while migrating: auto, postgres, mysql or none (auto locks on PostgreSQL and MySQL)"
-	switch {
-	case r.programLock():
-		lockUsage = "lock while migrating: auto, postgres, mysql or none (default the program's own lock)"
-	case r.appDB():
-		lockUsage = "lock while migrating: auto, postgres, mysql or none (auto asks the database, and locks on PostgreSQL and MySQL)"
-	}
-	fs.StringVar(&c.lock, "lock", c.lock, lockUsage)
+	fs.StringVar(&c.lock, "lock", c.lock, "lock while migrating: auto, postgres, mysql or none (auto locks on PostgreSQL and MySQL)")
 	fs.DurationVar(&c.timeout, "timeout", c.timeout, "stop the command after this `duration`, including waiting for the lock (default no limit)")
 	fs.BoolVar(&c.allowOutOfOrder, "allow-out-of-order", c.allowOutOfOrder, "apply pending migrations which sort before applied ones")
 	fs.BoolVar(&c.allowMissing, "allow-missing", c.allowMissing, "allow applied migrations which are not in the source")
 	fs.BoolVar(&c.allowNoDown, "allow-no-down", c.allowNoDown, "roll back migrations without Down statements by only removing them from the history")
 	fs.BoolVar(&c.rejectChanged, "reject-changed", c.rejectChanged, "fail instead of warning when an applied migration was edited after it was applied, which also makes status exit with an error")
-	fs.BoolVar(&c.verbose, "v", c.verbose, "also report each statement and waits for the lock")
+	fs.BoolVar(&c.verbose, "v", c.verbose, "also report each statement and each wait for the lock")
 	fs.StringVar(&c.logFormat, "log-format", c.logFormat, "progress `format`: text, or json for JSON lines on stderr, such as for CI")
 }
 
@@ -346,7 +332,7 @@ func (r *runner) commandFlags(cmd command) *flag.FlagSet {
 			usage += " " + cmd.args
 		}
 		fmt.Fprintf(fs.Output(), "Usage: %s\n\n%s.\n\nFlags:\n", usage, cmd.summary)
-		printFlags(fs, r.hidden(cmd.name))
+		fs.PrintDefaults()
 	}
 	return fs
 }
@@ -361,15 +347,7 @@ func (r *runner) usage(fs *flag.FlagSet) {
 	fmt.Fprintf(tw, "  help\tShow help for a command\n")
 	tw.Flush()
 	fmt.Fprintf(w, "\nFlags, which may also follow the command:\n")
-	printFlags(fs, r.hidden(""))
-	if !r.appDB() {
-		fmt.Fprintf(w, "\nThe database URL is read from $%s unless -url or -url-env is given.\n", defaultURLEnv)
-	}
-}
-
-// appDB reports whether the program provides the database.
-func (r *runner) appDB() bool {
-	return r.opts.Migrator != nil && r.opts.Migrator.DB != nil
+	fs.PrintDefaults()
 }
 
 // programLock reports whether the program provides the lock.
@@ -379,45 +357,13 @@ func (r *runner) programLock() bool {
 
 // embedded reports whether the program provides the migrations.
 func (r *runner) embedded() bool {
-	return r.opts.Source != nil || (r.opts.Migrator != nil && r.opts.Migrator.Source != nil)
+	return r.opts.Migrator != nil && r.opts.Migrator.Source != nil
 }
 
 // urlGiven reports whether the command line chooses a database, which then
 // replaces one the program provides.
 func (r *runner) urlGiven() bool {
 	return r.set["url"] || r.set["url-env"] || r.set["driver"]
-}
-
-// hidden returns which flags help leaves out for a command ("" for the
-// top-level help): the ones for a database or migrations which the program
-// provides, except -dir for new.
-func (r *runner) hidden(command string) func(name string) bool {
-	return func(name string) bool {
-		switch name {
-		case "url", "url-env", "driver":
-			return r.appDB()
-		case "dir":
-			return r.embedded() && command != "new"
-		default:
-			return false
-		}
-	}
-}
-
-// printFlags prints the defaults of the flags in fs, like PrintDefaults, except
-// the hidden ones.
-func printFlags(fs *flag.FlagSet, hidden func(name string) bool) {
-	shown := flag.NewFlagSet(fs.Name(), flag.ContinueOnError)
-	shown.SetOutput(fs.Output())
-	fs.VisitAll(func(f *flag.Flag) {
-		if !hidden(f.Name) {
-			shown.Var(f.Value, f.Name, f.Usage)
-			// Var records the current value as the default, which differs
-			// after parsing, as for "up -n 3 -h".
-			shown.Lookup(f.Name).DefValue = f.DefValue
-		}
-	})
-	shown.PrintDefaults()
 }
 
 func (r *runner) help(global *flag.FlagSet, args []string) int {
@@ -451,14 +397,12 @@ func noArgs(args []string) error {
 // then.
 func (r *runner) source() (migrasql.MigrationSource, error) {
 	switch {
-	case r.embedded() && r.set["dir"]:
-		return nil, usagef("-dir is only used by new, the migrations are built into the program")
-	case r.opts.Source != nil:
-		return r.opts.Source, nil
-	case r.opts.Migrator != nil && r.opts.Migrator.Source != nil:
-		return r.opts.Migrator.Source, nil
-	default:
+	case !r.embedded():
 		return &migrasql.DirMigrationSource{Dir: r.cfg.dir}, nil
+	case r.set["dir"]:
+		return nil, usagef("-dir is only used by new, the migrations are built into the program")
+	default:
+		return r.opts.Migrator.Source, nil
 	}
 }
 

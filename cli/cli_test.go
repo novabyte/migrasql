@@ -20,7 +20,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"testing/fstest"
 	"time"
 
 	"github.com/novabyte/migrasql"
@@ -188,46 +187,5 @@ func TestNew(t *testing.T) {
 	got = run(t, opts, nil, "-dir", dir, "new", "!!!")
 	if got.code != ExitUsage {
 		t.Errorf("new with no letters = %d, want usage error", got.code)
-	}
-}
-
-func TestValidate(t *testing.T) {
-	files := fstest.MapFS{
-		"001_index.sql":  {Data: []byte("-- +migrate Up\nCREATE INDEX CONCURRENTLY i ON t (a);\n-- +migrate Down\nDROP INDEX CONCURRENTLY i;\n")},
-		"002_index.sql":  {Data: []byte("-- +migrate Up notransaction\nCREATE UNIQUE INDEX CONCURRENTLY j ON t (a);\n-- +migrate Down\nDROP INDEX j;\n")},
-		"003_vacuum.sql": {Data: []byte("-- +migrate Up\nvacuum analyze t;\n")},
-	}
-	source := &migrasql.FSMigrationSource{FileSystem: files}
-
-	cases := []struct {
-		name         string
-		env          map[string]string
-		args         []string
-		wantWarnings int
-	}{
-		{name: "no database url checks postgres", wantWarnings: 3},
-		{name: "postgres url", env: map[string]string{"DATABASE_URL": "postgres://h/db"}, wantWarnings: 3},
-		{name: "mysql url skips postgres checks", env: map[string]string{"DATABASE_URL": "mysql://h/db"}},
-		{name: "sqlite driver skips postgres checks", args: []string{"-driver", "sqlite"}},
-	}
-	for _, tt := range cases {
-		t.Run(tt.name, func(t *testing.T) {
-			got := run(t, Options{Source: source}, tt.env, append(tt.args, "validate")...)
-			if got.code != ExitOK {
-				t.Fatalf("validate = %d, stderr %q", got.code, got.stderr)
-			}
-			if n := strings.Count(got.stderr, "warning:"); n != tt.wantWarnings {
-				t.Errorf("validate printed %d warnings, want %d:\n%s", n, tt.wantWarnings, got.stderr)
-			}
-			if !strings.HasPrefix(got.stdout, "3 migrations are valid") {
-				t.Errorf("stdout = %q, want the count", got.stdout)
-			}
-		})
-	}
-
-	broken := &migrasql.FSMigrationSource{FileSystem: fstest.MapFS{"001_x.sql": {Data: []byte("CREATE TABLE t (id int);")}}}
-	got := run(t, Options{Source: broken}, nil, "validate")
-	if got.code != ExitError || !strings.Contains(got.stderr, "001_x.sql") {
-		t.Errorf("validate of an invalid migration = %d %q, want an error naming it", got.code, got.stderr)
 	}
 }

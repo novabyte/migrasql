@@ -23,7 +23,9 @@ Main:
 
 	func main() {
 		cli.Main(cli.Options{
-			Source: &migrasql.FSMigrationSource{FileSystem: migrations, RootDir: "migrations"},
+			Migrator: &migrasql.Migrator{
+				Source: &migrasql.FSMigrationSource{FileSystem: migrations, RootDir: "migrations"},
+			},
 		})
 	}
 
