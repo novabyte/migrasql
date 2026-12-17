@@ -20,93 +20,9 @@ import (
 	"unicode"
 )
 
-// Kind is the type of SQL statement which has been parsed.
-type Kind int
-
-const (
-	KindUnknown Kind = iota
-	KindAlter
-	KindComment
-	KindCreate
-	KindDelete
-	KindDo
-	KindDrop
-	KindGrant
-	KindInsert
-	KindSelect
-	KindTruncate
-	KindUpdate
-	KindWith
-)
-
-func (k Kind) String() string {
-	switch k {
-	case KindAlter:
-		return "ALTER"
-	case KindComment:
-		return "COMMENT"
-	case KindCreate:
-		return "CREATE"
-	case KindDelete:
-		return "DELETE"
-	case KindDrop:
-		return "DROP"
-	case KindDo:
-		return "DO"
-	case KindGrant:
-		return "GRANT"
-	case KindInsert:
-		return "INSERT"
-	case KindSelect:
-		return "SELECT"
-	case KindTruncate:
-		return "TRUNCATE"
-	case KindUpdate:
-		return "UPDATE"
-	case KindWith:
-		return "WITH"
-	case KindUnknown:
-		return "UNKNOWN"
-	default:
-		panic("unreachable")
-	}
-}
-
-func kindOf(s string) Kind {
-	switch strings.ToUpper(s) {
-	case "ALTER":
-		return KindAlter
-	case "COMMENT":
-		return KindComment
-	case "CREATE":
-		return KindCreate
-	case "DELETE":
-		return KindDelete
-	case "DROP":
-		return KindDrop
-	case "DO":
-		return KindDo
-	case "GRANT":
-		return KindGrant
-	case "INSERT":
-		return KindInsert
-	case "SELECT":
-		return KindSelect
-	case "TRUNCATE":
-		return KindTruncate
-	case "UPDATE":
-		return KindUpdate
-	case "WITH":
-		return KindWith
-	default:
-		return KindUnknown
-	}
-}
-
 // Statement is a SQL statement with any comment lines which precede it in
 // source order.
 type Statement struct {
-	Kind     Kind
 	Comments []Token
 	Tokens   []Token
 }
@@ -141,27 +57,18 @@ func (s *Statement) Body() string {
 	return buf.String()
 }
 
-// String returns the statement as its tokenized output.
-func (s *Statement) String() string {
-	var buf strings.Builder
-	buf.WriteString(fmt.Sprintf("Statement{Kind: %s, Comments: %s}", s.Kind, s.Comments))
-	for _, t := range s.Tokens {
-		buf.WriteString(t.String())
-		buf.WriteRune(' ')
-	}
-	return buf.String()
-}
-
 // Parse reads an input and parses it as SQL source into statements which carry
 // any comment lines which immediately precede them in source order. Comments
 // which precede a statement are validated as migration directives.
 //
 // Statements are split on ';', except inside parentheses, as psql does, and
 // inside the BEGIN ... END and CASE ... END blocks of a routine body (CREATE
-// TRIGGER, PROCEDURE, FUNCTION or EVENT, or a MariaDB BEGIN NOT ATOMIC
-// block), where the inner ';' tokens stay part of the statement. COPY ... FROM
-// STDIN is an error because the data rows which follow it are not SQL, and so
-// is a psql meta-command such as \set at the start of a line.
+// TRIGGER, PROCEDURE, FUNCTION or EVENT, MySQL's ALTER EVENT, or a MariaDB
+// BEGIN NOT ATOMIC block), where the inner ';' tokens stay part of the
+// statement. COPY ... FROM STDIN is an error because the data rows which
+// follow it are not SQL, and so are a psql meta-command such as \set at the
+// start of a line and a statement which starts with the mysql client command
+// DELIMITER.
 func Parse(input string) ([]Statement, error) {
 	lexer := NewLexer(input)
 	statements := make([]Statement, 0)
@@ -175,14 +82,7 @@ func Parse(input string) ([]Statement, error) {
 		if line, ok := copyFromStdin(tokens); ok {
 			return fmt.Errorf("parse: COPY ... FROM STDIN on line %d is not supported, its data rows are not SQL", line)
 		}
-		kind := KindUnknown
-		for _, t := range tokens {
-			if t.Type != Hint {
-				kind = kindOf(t.Val)
-				break
-			}
-		}
-		statements = append(statements, Statement{Kind: kind, Comments: comments, Tokens: tokens})
+		statements = append(statements, Statement{Comments: comments, Tokens: tokens})
 		comments, tokens, parens, blocks = nil, nil, nil, blockTracker{}
 		return nil
 	}
@@ -232,6 +132,11 @@ func Parse(input string) ([]Statement, error) {
 				return statements, err
 			}
 		default:
+			// Checked before the next token is read, because a new delimiter
+			// such as $$ would be lexed as the start of a dollar quote.
+			if len(tokens) == 0 && t.Type == Ident && strings.EqualFold(t.Val, "DELIMITER") {
+				return statements, fmt.Errorf("parse: mysql client command DELIMITER on line %d is not supported, write stored programs with ordinary ';' separators", t.Line)
+			}
 			switch {
 			case isChar(t, "("):
 				parens = append(parens, t.Line)

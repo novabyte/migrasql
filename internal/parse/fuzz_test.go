@@ -22,7 +22,7 @@ import (
 // FuzzParse checks that Parse doesn't panic or hang, and that Body() is a
 // faithful rendering of each statement: lexing it gives back the statement's
 // tokens, with the same tokens adjacent, and parsing it gives back one
-// statement of the same kind.
+// statement with the same Body().
 func FuzzParse(f *testing.F) {
 	seeds := []string{
 		"",
@@ -93,8 +93,8 @@ func FuzzParse(f *testing.F) {
 			if len(again) != 1 {
 				t.Fatalf("statement %d: Parse(%q): got %d statements, want 1", i, body+";", len(again))
 			}
-			if again[0].Kind != stmt.Kind {
-				t.Fatalf("statement %d: Parse(%q): got kind %s, want %s", i, body+";", again[0].Kind, stmt.Kind)
+			if got := again[0].Body(); got != body {
+				t.Fatalf("statement %d: Parse(%q): got body %q, want %q", i, body+";", got, body)
 			}
 		}
 	})
