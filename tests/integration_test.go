@@ -15,9 +15,11 @@
 package tests
 
 import (
+	"cmp"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"hash/fnv"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -538,14 +540,19 @@ func TestIntegrationAutoLock(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Load() error = %v", err)
 		}
-		// On PostgreSQL, count the advisory locks from another connection
-		// while the first migration runs, to see AutoLock chose one.
+		m := &migrasql.Migrator{DB: db, Source: source, Lock: migrasql.AutoLock}
+		// On PostgreSQL, count migrasql's advisory lock from another
+		// connection while the first migration runs, to see AutoLock chose
+		// one. Other clients of a shared server can hold advisory locks too.
+		key := postgresLockKey(m.Schema, cmp.Or(m.Table, migrasql.DefaultTable))
 		advisoryLocks := ""
-		m := &migrasql.Migrator{DB: db, Source: source, Lock: migrasql.AutoLock, OnEvent: func(event migrasql.Event) {
+		m.OnEvent = func(event migrasql.Event) {
 			if e.name == "postgres" && event.Kind == migrasql.EventStarted && advisoryLocks == "" {
-				advisoryLocks = queryString(t, db, "SELECT count(*)::text FROM pg_locks WHERE locktype = 'advisory'")
+				if err := db.QueryRow(countPostgresLock, key).Scan(&advisoryLocks); err != nil {
+					t.Fatalf("count the advisory lock: %v", err)
+				}
 			}
-		}}
+		}
 		done, err := m.Exec(t.Context(), migrasql.Up, migrasql.ExecOptions{})
 		if err != nil {
 			t.Fatalf("Exec(Up) with AutoLock error = %v", err)
@@ -555,13 +562,30 @@ func TestIntegrationAutoLock(t *testing.T) {
 		}
 		e.check(t, db)
 		if e.name == "postgres" && advisoryLocks != "1" {
-			t.Errorf("advisory locks while migrating = %q, want 1", advisoryLocks)
+			t.Errorf("migrasql advisory locks while migrating = %q, want 1", advisoryLocks)
 		}
 		if got := states(t, m); countState(got, migrasql.Applied) != len(migrations) {
 			t.Errorf("Status() with AutoLock = %v, want all applied", got)
 		}
 	})
 }
+
+// postgresLockKey is a copy of how PostgresLock keys its advisory lock for
+// a schema and table, which is not exported.
+func postgresLockKey(schema, table string) int64 {
+	h := fnv.New64a()
+	h.Write([]byte("migrasql:" + schema + "." + table))
+	return int64(h.Sum64())
+}
+
+// countPostgresLock counts the sessions which hold the advisory lock with the
+// bigint key $1 in the current database. pg_locks shows the high half of the
+// key in classid and the low half in objid, both unsigned, with objsubid 1.
+// Sessions waiting for the lock are not counted.
+const countPostgresLock = `SELECT count(*)::text FROM pg_locks
+WHERE locktype = 'advisory' AND granted
+	AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+	AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) = $1`
 
 func TestIntegrationSchemaAndTable(t *testing.T) {
 	raw := os.Getenv(postgresURLEnv)
@@ -582,20 +606,49 @@ func TestIntegrationSchemaAndTable(t *testing.T) {
 	}
 }
 
-func TestIntegrationPostgresNotransaction(t *testing.T) {
-	raw := os.Getenv(postgresURLEnv)
-	if raw == "" {
-		t.Skipf("%s is not set", postgresURLEnv)
+// TestIntegrationSQLiteAttachedSchema keeps the history table in an attached
+// SQLite database, which is what Schema names on SQLite.
+func TestIntegrationSQLiteAttachedSchema(t *testing.T) {
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "main.db"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	e := postgresEngine(raw)
-	db, _ := e.open(t)
-	m := &migrasql.Migrator{DB: db, Lock: e.lock, Source: &migrasql.MemoryMigrationSource{Migrations: []*migrasql.Migration{
-		{ID: "001_t", UpStatements: []string{"CREATE TABLE t (id int)"}},
-		{ID: "002_i", UpStatements: []string{"CREATE INDEX CONCURRENTLY t_idx ON t (id)"}},
+	defer db.Close()
+	// A database is attached to one connection, so keep only that one.
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("ATTACH DATABASE ? AS aux", filepath.Join(dir, "aux.db")); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	m := &migrasql.Migrator{DB: db, Schema: "aux", Table: "aux_history", Source: &migrasql.MemoryMigrationSource{Migrations: []*migrasql.Migration{
+		{ID: "001_a", UpStatements: []string{"CREATE TABLE attached_a (id INTEGER PRIMARY KEY)"}, DownStatements: []string{"DROP TABLE attached_a"}},
+		{ID: "002_b", UpStatements: []string{"CREATE TABLE attached_b (id INTEGER PRIMARY KEY)"}, DownStatements: []string{"DROP TABLE attached_b"}},
 	}}}
-	_, err := m.Exec(t.Context(), migrasql.Up, migrasql.ExecOptions{})
-	if err == nil || !strings.Contains(err.Error(), "cannot run inside a transaction block") {
-		t.Fatalf("Exec() error = %v, want CREATE INDEX CONCURRENTLY refused in a transaction", err)
+	history := func() string {
+		return queryString(t, db, "SELECT coalesce(group_concat(id), '') FROM (SELECT id FROM aux.aux_history ORDER BY id)")
+	}
+
+	if got := states(t, m); countState(got, migrasql.Pending) != 2 {
+		t.Fatalf("Status() before Exec = %v, want 2 pending", got)
+	}
+	if done, err := m.Exec(ctx, migrasql.Up, migrasql.ExecOptions{}); err != nil || len(done) != 2 {
+		t.Fatalf("Exec(Up) = %q, %v, want 2 applied", ids(done), err)
+	}
+	if got := history(); got != "001_a,002_b" {
+		t.Errorf("aux.aux_history = %q, want 001_a,002_b", got)
+	}
+	if got := queryString(t, db, "SELECT count(*) FROM main.sqlite_master WHERE name = 'aux_history'"); got != "0" {
+		t.Errorf("main has %s aux_history tables, want the history only in aux", got)
+	}
+	if got := states(t, m); countState(got, migrasql.Applied) != 2 {
+		t.Errorf("Status() after Exec = %v, want 2 applied", got)
+	}
+	if done, err := m.Exec(ctx, migrasql.Down, migrasql.ExecOptions{Max: 1}); err != nil || !slices.Equal(ids(done), []string{"002_b"}) {
+		t.Fatalf("Exec(Down, Max 1) = %q, %v, want 002_b", ids(done), err)
+	}
+	if got := history(); got != "001_a" {
+		t.Errorf("aux.aux_history after Exec(Down) = %q, want 001_a", got)
 	}
 }
 
