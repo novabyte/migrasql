@@ -158,7 +158,7 @@ Commands:
 | `mysql://user:pass@host:3306/db` | `mysql` (go-sql-driver), with the URL converted to its DSN format | `GET_LOCK` |
 | `sqlite:path/app.db` or `file:app.db?...` | `sqlite` (modernc), then `sqlite3` (mattn) | none |
 
-Use `-driver` to choose the driver yourself. A `postgres://`, `mysql://` or `sqlite:` URL is still converted for it, and any other URL or data source name is passed to it unchanged. The path in a `sqlite:` URL is percent-decoded, so `sqlite:my%20app.db` opens `my app.db`. In a `mysql://` URL, percent-encode special characters such as `/ ? # %` in the credentials.
+Use `-driver` to choose the driver yourself. A `postgres://`, `mysql://` or `sqlite:` URL is still converted for it, and any other URL or data source name is passed to it unchanged. The path in a `sqlite:` URL is percent-decoded, so `sqlite:my%20app.db` opens `my app.db`. In a `mysql://` URL, percent-encode special characters such as `/ ? # %` in the credentials. The scheme may be in any case, and a `postgres` or `mysql` URL needs the `//` after its scheme.
 
 Prefer the environment variable to `-url`, which leaves credentials visible in process listings and shell history. Error messages never include the URL.
 

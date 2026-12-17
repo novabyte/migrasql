@@ -144,6 +144,12 @@ func resolveDatabase(rawURL, driver string, registered []string, checkRegistered
 
 	dsn := rawURL
 	switch e {
+	case enginePostgres:
+		converted, err := postgresDSN(rawURL, scheme)
+		if err != nil {
+			return database{}, err
+		}
+		dsn = converted
 	case engineMySQL:
 		converted, err := mysqlDSN(rawURL)
 		if err != nil {
@@ -178,10 +184,28 @@ func urlScheme(rawURL string) string {
 	return scheme
 }
 
+// postgresDSN writes the scheme of a postgres:// or postgresql:// URL in
+// lowercase. PostgreSQL drivers only recognise a URL by its lowercase prefix
+// and read anything else as keyword=value settings, which would send the
+// credentials to the server as the name of a setting, so a URL without "//"
+// is an error too.
+func postgresDSN(rawURL, scheme string) (string, error) {
+	rest := rawURL[len(scheme):]
+	if !strings.HasPrefix(rest, "://") {
+		return "", errors.New("invalid PostgreSQL URL, write it as postgres://user@host:port/database")
+	}
+	return strings.ToLower(scheme) + rest, nil
+}
+
 // mysqlDSN converts a mysql://user:password@host:port/database?params URL into
 // the data source name format of github.com/go-sql-driver/mysql, which does
 // not accept URLs.
 func mysqlDSN(rawURL string) (string, error) {
+	if _, rest, _ := strings.Cut(rawURL, ":"); !strings.HasPrefix(rest, "//") {
+		// Without "//" the host and credentials would be ignored, which
+		// would connect to localhost instead.
+		return "", errors.New("invalid MySQL URL, write it as mysql://user@host:port/database")
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		// The parser's message can quote part of the URL, such as a port
@@ -220,11 +244,11 @@ func mysqlDSN(rawURL string) (string, error) {
 // sqliteDSN converts sqlite:path, sqlite://path and sqlite:///path URLs into
 // a file path, decoding percent-escapes in the path. A query string is kept
 // as it is, since the drivers read it themselves. file: URIs are passed
-// through, since SQLite drivers accept them.
+// through with the scheme in lowercase, since SQLite drivers accept them.
 func sqliteDSN(rawURL string) (string, error) {
 	scheme, rest, _ := strings.Cut(rawURL, ":")
 	if strings.EqualFold(scheme, "file") {
-		return rawURL, nil
+		return "file:" + rest, nil
 	}
 	if path, ok := strings.CutPrefix(rest, "//"); ok {
 		rest = path

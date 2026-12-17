@@ -331,7 +331,7 @@ func (r *runner) parse(args []string) (*invocation, int) {
 		}
 	}
 	if cmd == nil {
-		fmt.Fprintf(r.stderr, "%s: unknown command %q, run \"%s help\" for a list\n", r.name, name, r.name)
+		fmt.Fprintf(r.stderr, "%s: unknown command %s, run \"%s help\" for a list\n", r.name, quoteArg(name), r.name)
 		return nil, ExitUsage
 	}
 
@@ -471,15 +471,30 @@ func (r *runner) help(global *flag.FlagSet, args []string) int {
 			return ExitOK
 		}
 	}
-	fmt.Fprintf(r.stderr, "%s help: unknown command %q\n", r.name, args[0])
+	fmt.Fprintf(r.stderr, "%s help: unknown command %s\n", r.name, quoteArg(args[0]))
 	return ExitUsage
 }
 
 func noArgs(args []string) error {
 	if len(args) > 0 {
-		return usagef("unexpected argument %q", args[0])
+		return usagef("unexpected argument %s", quoteArg(args[0]))
 	}
 	return nil
+}
+
+// quoteArg quotes a command line argument for an error message if it is a
+// plain word or path, such as a mistyped command. Any other argument, such as
+// a database URL given without -url, can hold secrets, so it is not shown.
+func quoteArg(arg string) string {
+	for _, c := range arg {
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case c == '-', c == '_', c == '.', c == '/':
+		default:
+			return "(not shown, as it may hold secrets)"
+		}
+	}
+	return fmt.Sprintf("%q", arg)
 }
 
 // source returns where the migrations come from: the program, or -dir. -dir

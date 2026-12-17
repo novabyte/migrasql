@@ -32,6 +32,8 @@ func TestResolveDatabase(t *testing.T) {
 	}{
 		{name: "postgres prefers pgx", url: "postgres://u@localhost/app", registered: []string{"postgres", "pgx"}, want: database{enginePostgres, "pgx", "postgres://u@localhost/app"}},
 		{name: "postgresql scheme with lib/pq", url: "postgresql://localhost/app", registered: []string{"postgres"}, want: database{enginePostgres, "postgres", "postgresql://localhost/app"}},
+		{name: "postgres scheme lowercased", url: "Postgres://u@localhost/app?sslmode=disable", registered: []string{"pgx"}, want: database{enginePostgres, "pgx", "postgres://u@localhost/app?sslmode=disable"}},
+		{name: "postgresql scheme lowercased for an explicit driver", url: "POSTGRESQL://localhost/App", driver: "postgres", want: database{enginePostgres, "postgres", "postgresql://localhost/App"}},
 		{name: "mysql url converted", url: "mysql://root@db:3306/app?parseTime=true", registered: []string{"mysql"}, want: database{engineMySQL, "mysql", "root@tcp(db:3306)/app?parseTime=true"}},
 		{name: "mysql credentials decoded", url: "mysql://us%40er:" + escapedKey + "@h/app", registered: []string{"mysql"}, want: database{engineMySQL, "mysql", "us@er:" + key + "@tcp(h)/app"}},
 		{name: "mysql database name with an escaped percent", url: "mysql://u@h/my%2525db", registered: []string{"mysql"}, want: database{engineMySQL, "mysql", "u@tcp(h)/my%2525db"}},
@@ -53,6 +55,7 @@ func TestResolveDatabase(t *testing.T) {
 		{name: "sqlite query string kept", url: "sqlite:my%20db.db?_pragma=busy_timeout%285000%29&_txlock=immediate", registered: []string{"sqlite"}, want: database{engineSQLite, "sqlite", "my db.db?_pragma=busy_timeout%285000%29&_txlock=immediate"}},
 		{name: "sqlite file uri kept", url: "file:app.db?mode=memory", registered: []string{"sqlite"}, want: database{engineSQLite, "sqlite", "file:app.db?mode=memory"}},
 		{name: "sqlite file uri not decoded", url: "file:my%20db.db?mode=ro", registered: []string{"sqlite"}, want: database{engineSQLite, "sqlite", "file:my%20db.db?mode=ro"}},
+		{name: "sqlite file uri scheme lowercased", url: "FILE:App.db", registered: []string{"sqlite"}, want: database{engineSQLite, "sqlite", "file:App.db"}},
 		{name: "unregistered driver allowed", url: "postgres://localhost/app", anyDriver: true, want: database{enginePostgres, "pgx", "postgres://localhost/app"}},
 		{name: "explicit driver with a data source name", url: "host=localhost:5432 dbname=app", driver: "pgx", want: database{enginePostgres, "pgx", "host=localhost:5432 dbname=app"}},
 		{name: "explicit driver with a mysql url", url: "mysql://root@db/app", driver: "custom", want: database{engineMySQL, "custom", "root@tcp(db)/app"}},
@@ -79,6 +82,8 @@ func TestResolveDatabaseURLErrors(t *testing.T) {
 	const (
 		invalidMySQL  = "invalid MySQL URL, check its host, port and percent-escapes, and percent-encode special characters such as / ? # % in the credentials"
 		invalidSQLite = "invalid SQLite URL, check the percent-escapes in its path, a literal % is written %25"
+		mysqlForm     = "invalid MySQL URL, write it as mysql://user@host:port/database"
+		postgresForm  = "invalid PostgreSQL URL, write it as postgres://user@host:port/database"
 		// key is joined into the URLs so that the test does not hold a URL
 		// with credentials.
 		key = "k3y9"
@@ -92,13 +97,17 @@ func TestResolveDatabaseURLErrors(t *testing.T) {
 		{name: "mysql bad escape in the credentials", url: "mysql://root:" + key + "%zz@db/app", want: invalidMySQL, hidden: []string{key, "%zz"}},
 		{name: "mysql bad escape in the host", url: "mysql://root:" + key + "@d%zzb/app", want: invalidMySQL, hidden: []string{key, "%zz"}},
 		{name: "mysql user name with a colon", url: "mysql://ro%3Aot:" + key + "@db/app", want: "invalid MySQL URL, the MySQL driver cannot take a user name which contains ':'", hidden: []string{key, "ro:ot"}},
+		{name: "mysql driver DSN after the scheme", url: "mysql:root:" + key + "@tcp(db:3306)/app", want: mysqlForm, hidden: []string{key, "db:3306"}},
+		{name: "mysql one slash", url: "mysql:/app", want: mysqlForm},
+		{name: "postgres without slashes", url: "postgres:u:" + key + "@db/app?sslmode=disable", want: postgresForm, hidden: []string{key, "db/app"}},
+		{name: "postgresql uppercase without slashes", url: "POSTGRESQL:u:" + key + "@db/app", want: postgresForm, hidden: []string{key}},
 		{name: "sqlite bad escape", url: "sqlite:" + key + "%zz.db", want: invalidSQLite, hidden: []string{key, "%zz"}},
 		{name: "sqlite3 truncated escape", url: "sqlite3:///var/" + key + "%2", want: invalidSQLite, hidden: []string{key, "%2\""}},
 		{name: "sqlite escaped question mark", url: "sqlite:" + key + "%3F.db", want: "invalid SQLite URL, its path cannot contain an escaped '?', which SQLite drivers read as the start of the parameters, use a file: URL", hidden: []string{key}},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := resolveDatabase(tt.url, "", []string{"mysql", "sqlite", "sqlite3"}, true)
+			got, err := resolveDatabase(tt.url, "", []string{"pgx", "mysql", "sqlite", "sqlite3"}, true)
 			if err == nil {
 				t.Fatalf("resolveDatabase() = %+v, want error %q", got, tt.want)
 			}

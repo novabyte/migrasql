@@ -89,6 +89,10 @@ func TestRun(t *testing.T) {
 		{name: "unparseable data source name in json", args: []string{"-log-format", "json", "-driver", "mysql", "-url", dsn, "status"}, wantCode: ExitError, want: "open the database: sql: unknown driver"},
 		{name: "data source name without a driver", args: []string{"-url", "host=db " + secret, "status"}, wantCode: ExitError, want: "cannot tell the database from the URL,"},
 		{name: "help after -url", args: []string{"-url", "postgres://root:" + secret + "@db/app", "up", "-h"}, want: "Usage: migrasql up"},
+		{name: "url as the command", args: []string{"postgres://root:" + secret + "@db/app", "up"}, wantCode: ExitUsage, want: "migrasql: unknown command (not shown, as it may hold secrets)"},
+		{name: "url as help's command", args: []string{"help", "mysql://root:" + secret + "@db/app"}, wantCode: ExitUsage, want: "migrasql help: unknown command (not shown, as it may hold secrets)"},
+		{name: "path as an argument", args: []string{"up", "migrations/extra"}, wantCode: ExitUsage, want: `migrasql up: unexpected argument "migrations/extra"`},
+		{name: "url as an argument", args: []string{"up", "postgres://root:" + secret + "@db/app"}, wantCode: ExitUsage, want: "migrasql up: unexpected argument (not shown, as it may hold secrets)"},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
