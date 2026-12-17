@@ -15,6 +15,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"slices"
@@ -100,40 +101,45 @@ func engineOfDriver(driver string) engine {
 }
 
 // resolveDatabase chooses the driver and data source name for a database URL.
-// If driver is empty it is chosen from the URL scheme among the registered
-// drivers, and the URL is converted into the form that driver expects. If
-// driver is set the URL is passed to it unchanged. If checkRegistered is false
-// the first candidate driver is used even if it is not registered.
+// A postgres, mysql or sqlite URL is converted into the form the drivers for
+// its engine expect, and if driver is empty the driver is chosen among the
+// registered ones for the engine. A URL with another scheme, or none, needs
+// driver and is passed to it unchanged. If checkRegistered is false the first
+// candidate driver is used even if it is not registered.
+//
+// Errors never quote the URL, since it can hold secrets even when it cannot
+// be parsed.
 func resolveDatabase(rawURL, driver string, registered []string, checkRegistered bool) (database, error) {
 	if rawURL == "" {
-		return database{}, fmt.Errorf("no database URL, set DATABASE_URL or pass -url")
+		return database{}, fmt.Errorf("no database URL, set %s or pass -url", defaultURLEnv)
 	}
-	scheme, _, _ := strings.Cut(rawURL, ":")
-	if driver != "" {
-		e := engineOfScheme(scheme)
-		if e == engineUnknown {
-			e = engineOfDriver(driver)
-		}
-		return database{engine: e, driver: driver, dsn: rawURL}, nil
-	}
-
+	scheme := urlScheme(rawURL)
 	e := engineOfScheme(scheme)
 	if e == engineUnknown {
-		return database{}, fmt.Errorf("cannot tell the database from the URL scheme %q, use a postgres://, mysql:// or sqlite: URL or pass -driver", scheme)
-	}
-	candidates := e.drivers()
-	chosen := ""
-	for _, candidate := range candidates {
-		if slices.Contains(registered, candidate) {
-			chosen = candidate
-			break
+		switch {
+		case driver != "":
+			return database{engine: engineOfDriver(driver), driver: driver, dsn: rawURL}, nil
+		case scheme != "" && strings.HasPrefix(rawURL, scheme+"://"):
+			return database{}, fmt.Errorf("cannot tell the database from the URL scheme %q, use a postgres://, mysql:// or sqlite: URL or pass -driver", scheme)
+		default:
+			return database{}, errors.New("cannot tell the database from the URL, use a postgres://, mysql:// or sqlite: URL or pass -driver")
 		}
 	}
-	if chosen == "" {
-		if checkRegistered {
-			return database{}, fmt.Errorf("no %s driver is registered, the program must import one of the database/sql drivers %q", e, candidates)
+
+	if driver == "" {
+		candidates := e.drivers()
+		for _, candidate := range candidates {
+			if slices.Contains(registered, candidate) {
+				driver = candidate
+				break
+			}
 		}
-		chosen = candidates[0]
+		if driver == "" {
+			if checkRegistered {
+				return database{}, fmt.Errorf("no %s driver is registered, the program must import one of the database/sql drivers %q", e, candidates)
+			}
+			driver = candidates[0]
+		}
 	}
 
 	dsn := rawURL
@@ -145,9 +151,31 @@ func resolveDatabase(rawURL, driver string, registered []string, checkRegistered
 		}
 		dsn = converted
 	case engineSQLite:
-		dsn = sqliteDSN(rawURL)
+		converted, err := sqliteDSN(rawURL)
+		if err != nil {
+			return database{}, err
+		}
+		dsn = converted
 	}
-	return database{engine: e, driver: chosen, dsn: dsn}, nil
+	return database{engine: e, driver: driver, dsn: dsn}, nil
+}
+
+// urlScheme returns the scheme which starts rawURL, or "" if it does not
+// start with one, as in "host=localhost dbname=app".
+func urlScheme(rawURL string) string {
+	scheme, _, found := strings.Cut(rawURL, ":")
+	if !found {
+		return ""
+	}
+	for i, c := range scheme {
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z':
+		case i > 0 && ('0' <= c && c <= '9' || c == '+' || c == '-' || c == '.'):
+		default:
+			return ""
+		}
+	}
+	return scheme
 }
 
 // mysqlDSN converts a mysql://user:password@host:port/database?params URL into
@@ -156,11 +184,20 @@ func resolveDatabase(rawURL, driver string, registered []string, checkRegistered
 func mysqlDSN(rawURL string) (string, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return "", fmt.Errorf("invalid MySQL URL: %w", err)
+		// The parser's message can quote part of the URL, such as a port
+		// which is really the credentials cut off at an unescaped '/'.
+		return "", errors.New("invalid MySQL URL, check its host, port and percent-escapes, and percent-encode special characters such as / ? # % in the credentials")
 	}
 	var b strings.Builder
 	if u.User != nil {
-		b.WriteString(u.User.Username())
+		// The driver uses the credentials without decoding them and splits
+		// them at the first ':', so they are written decoded and the user
+		// name cannot hold a ':'.
+		user := u.User.Username()
+		if strings.Contains(user, ":") {
+			return "", errors.New("invalid MySQL URL, the MySQL driver cannot take a user name which contains ':'")
+		}
+		b.WriteString(user)
 		if password, ok := u.User.Password(); ok {
 			b.WriteString(":" + password)
 		}
@@ -169,24 +206,41 @@ func mysqlDSN(rawURL string) (string, error) {
 	if u.Host != "" {
 		b.WriteString("tcp(" + u.Host + ")")
 	}
-	b.WriteString("/" + strings.TrimPrefix(u.Path, "/"))
+	// The driver finds the database name after the last '/' and decodes it
+	// with url.PathUnescape, so it is written escaped, as is any '/' in the
+	// parameters. The driver decodes the values of the parameters which can
+	// hold a '/', such as loc and system variables.
+	b.WriteString("/" + url.PathEscape(strings.TrimPrefix(u.Path, "/")))
 	if u.RawQuery != "" {
-		b.WriteString("?" + u.RawQuery)
+		b.WriteString("?" + strings.ReplaceAll(u.RawQuery, "/", "%2F"))
 	}
 	return b.String(), nil
 }
 
 // sqliteDSN converts sqlite:path, sqlite://path and sqlite:///path URLs into
-// a file path. file: URIs are passed through, since SQLite drivers accept them.
-func sqliteDSN(rawURL string) string {
+// a file path, decoding percent-escapes in the path. A query string is kept
+// as it is, since the drivers read it themselves. file: URIs are passed
+// through, since SQLite drivers accept them.
+func sqliteDSN(rawURL string) (string, error) {
 	scheme, rest, _ := strings.Cut(rawURL, ":")
 	if strings.EqualFold(scheme, "file") {
-		return rawURL
+		return rawURL, nil
 	}
 	if path, ok := strings.CutPrefix(rest, "//"); ok {
-		return path
+		rest = path
 	}
-	return rest
+	escaped, query, hasQuery := strings.Cut(rest, "?")
+	path, err := url.PathUnescape(escaped)
+	if err != nil {
+		return "", errors.New("invalid SQLite URL, check the percent-escapes in its path, a literal % is written %25")
+	}
+	if strings.Contains(path, "?") {
+		return "", errors.New("invalid SQLite URL, its path cannot contain an escaped '?', which SQLite drivers read as the start of the parameters, use a file: URL")
+	}
+	if hasQuery {
+		path += "?" + query
+	}
+	return path, nil
 }
 
 // lockFor returns the LockFunc for a -lock flag value.

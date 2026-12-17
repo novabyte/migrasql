@@ -16,13 +16,18 @@ package tests
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/novabyte/migrasql/cli"
 )
 
@@ -284,4 +289,50 @@ func TestIntegrationCLIProgress(t *testing.T) {
 			t.Errorf("failed up with JSON logs = %d, want an ERROR record\n%s", got.code, got.stderr)
 		}
 	})
+}
+
+// TestCLIMySQLDSN checks that the MySQL driver parses the data source name
+// which the CLI makes from a mysql:// URL into the parts of the URL, each
+// decoded once.
+func TestCLIMySQLDSN(t *testing.T) {
+	// key holds characters which a URL must escape. It is joined into the
+	// URL so that the test does not hold a URL with credentials.
+	const key, escapedKey = "k/e?y#5%:@", "k%2Fe%3Fy%235%25:%40"
+	cases := []struct {
+		name, url            string
+		user, passwd, dbName string
+		params               map[string]string
+	}{
+		{name: "escaped credentials", url: "mysql://us%40er:" + escapedKey + "@db:3306/app", user: "us@er", passwd: key, dbName: "app"},
+		{name: "escaped percent in the database name", url: "mysql://u@db/my%2525db", user: "u", dbName: "my%25db"},
+		{name: "percent in the database name", url: "mysql://u@db/50%25off", user: "u", dbName: "50%off"},
+		{name: "space and slash in the database name", url: "mysql://u@db/my%20a%2Fb", user: "u", dbName: "my a/b"},
+		{name: "slash and escapes in parameters", url: "mysql://u@db/app?time_zone=%27Europe/Paris%27&sql_mode=ANSI%2CTRADITIONAL", user: "u", dbName: "app", params: map[string]string{"time_zone": "'Europe/Paris'", "sql_mode": "ANSI,TRADITIONAL"}},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			var dsn string
+			open := func(_ context.Context, _, source string) (*sql.DB, error) {
+				dsn = source
+				return nil, errors.New("not opened")
+			}
+			var stderr bytes.Buffer
+			code := cli.Run(t.Context(), []string{"-url", tt.url, "status"}, cli.Options{Open: open, Stdout: io.Discard, Stderr: &stderr})
+			if code != cli.ExitError || dsn == "" {
+				t.Fatalf("Run() = %d without opening the database\n%s", code, stderr.String())
+			}
+			cfg, err := mysql.ParseDSN(dsn)
+			if err != nil {
+				t.Fatalf("mysql.ParseDSN() error = %v", err)
+			}
+			if cfg.User != tt.user || cfg.Passwd != tt.passwd || cfg.DBName != tt.dbName {
+				t.Errorf("mysql.ParseDSN() user, passwd, database = %q, %q, %q, want %q, %q, %q", cfg.User, cfg.Passwd, cfg.DBName, tt.user, tt.passwd, tt.dbName)
+			}
+			for name, want := range tt.params {
+				if got := cfg.Params[name]; got != want {
+					t.Errorf("mysql.ParseDSN() parameter %s = %q, want %q", name, got, want)
+				}
+			}
+		})
+	}
 }

@@ -260,25 +260,37 @@ func TestEmbeddedMigrator(t *testing.T) {
 	})
 
 	t.Run("a URL replaces the program's database", func(t *testing.T) {
-		appDB, urlDB := unreachableDB(t), unreachableDB(t)
-		var opened string
-		opts := Options{
-			Migrator: &migrasql.Migrator{DB: appDB, Source: source},
-			Open: func(_ context.Context, driver, dsn string) (*sql.DB, error) {
-				opened = driver + " " + dsn
-				return urlDB, nil
-			},
+		cases := []struct {
+			name, opened string
+			args         []string
+			lock         migrasql.LockFunc
+		}{
+			{name: "url", args: []string{"-url", "postgres://h/db"}, opened: "pgx postgres://h/db", lock: migrasql.PostgresLock},
+			{name: "driver with a known scheme", args: []string{"-driver", "mysql", "-url", "mysql://u@h/db"}, opened: "mysql u@tcp(h)/db", lock: migrasql.MySQLLock},
 		}
-		m, closeDB := migratorFor(t, opts, "-url", "postgres://h/db", "status")
-		if m.DB != urlDB || opened != "pgx postgres://h/db" {
-			t.Fatalf("DB is not the one from -url, opened %q", opened)
+		for _, tt := range cases {
+			t.Run(tt.name, func(t *testing.T) {
+				appDB, urlDB := unreachableDB(t), unreachableDB(t)
+				var opened string
+				opts := Options{
+					Migrator: &migrasql.Migrator{DB: appDB, Source: source},
+					Open: func(_ context.Context, driver, dsn string) (*sql.DB, error) {
+						opened = driver + " " + dsn
+						return urlDB, nil
+					},
+				}
+				m, closeDB := migratorFor(t, opts, append(tt.args, "status")...)
+				if m.DB != urlDB || opened != tt.opened {
+					t.Fatalf("DB is not the one from the command line, opened %q, want %q", opened, tt.opened)
+				}
+				if !sameFunc(m.Lock, tt.lock) {
+					t.Error("Lock is not chosen from the URL")
+				}
+				closeDB()
+				checkClosed(t, urlDB)
+				checkOpen(t, appDB)
+			})
 		}
-		if !sameFunc(m.Lock, migrasql.PostgresLock) {
-			t.Error("Lock is not chosen from the URL")
-		}
-		closeDB()
-		checkClosed(t, urlDB)
-		checkOpen(t, appDB)
 	})
 
 	t.Run("commands use the program's database and leave it open", func(t *testing.T) {
