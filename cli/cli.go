@@ -229,8 +229,7 @@ func Run(ctx context.Context, args []string, opts Options) int {
 		defer cancel()
 	}
 	if err := inv.run(ctx, inv.args); err != nil {
-		var usage *usageError
-		if errors.As(err, &usage) {
+		if _, ok := errors.AsType[*usageError](err); ok {
 			fmt.Fprintf(r.stderr, "%s %s: %v\n", r.name, inv.cmd.name, err)
 			inv.fs.Usage()
 			return ExitUsage

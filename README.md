@@ -21,7 +21,7 @@ migrasql
 
 ## Install
 
-**The command line tool**, with the pgx driver for PostgreSQL, as a tool of your module (Go 1.25 or later):
+**The command line tool**, with the pgx driver for PostgreSQL, as a tool of your module (Go 1.26 or later):
 
 ```sh
 go get -tool github.com/novabyte/migrasql/cmd/migrasql@latest
@@ -38,7 +38,7 @@ go tool -modfile=tools.mod migrasql up
 
 You can also install it as a standalone program with `go install github.com/novabyte/migrasql/cmd/migrasql@latest`.
 
-**The library** (Go 1.25 or later):
+**The library** (Go 1.26 or later):
 
 ```sh
 go get github.com/novabyte/migrasql
