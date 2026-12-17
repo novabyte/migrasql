@@ -1,0 +1,39 @@
+name: "Release Check"
+
+on:
+    push:
+        tags: [ "cmd/migrasql/v*" ]
+
+jobs:
+    command-module:
+        runs-on: ubuntu-latest
+        steps:
+        -   name: "Checkout repository"
+            uses: actions/checkout@v4
+            with:
+                fetch-depth: 0
+
+        -   name: "Set up Go toolchain"
+            uses: actions/setup-go@v5
+            with:
+                go-version: "stable"
+                cache-dependency-path: "cmd/migrasql/go.sum"
+
+        -   name: "Check the command requires a released library"
+            working-directory: cmd/migrasql
+            run: |
+                if go mod edit -json | jq -e '.Replace' > /dev/null; then
+                    echo "::error file=cmd/migrasql/go.mod::remove the replace directive before tagging the command, go install ignores it"
+                    exit 1
+                fi
+                version=$(go mod edit -json | jq -r '.Require[] | select(.Path == "github.com/novabyte/migrasql") | .Version')
+                if ! git rev-parse -q --verify "refs/tags/${version}" > /dev/null; then
+                    echo "::error file=cmd/migrasql/go.mod::github.com/novabyte/migrasql ${version} is not a tag of this repository, tag the library first and require that version"
+                    exit 1
+                fi
+
+        -   name: "Build the command as go install would"
+            working-directory: cmd/migrasql
+            env:
+                GOWORK: "off"
+            run: go build ./...
