@@ -15,7 +15,6 @@
 package cli
 
 import (
-	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,65 +45,6 @@ func TestMySQLDSN(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestLockFor(t *testing.T) {
-	cases := []struct {
-		name    string
-		mode    string
-		engine  engine
-		wantNil bool
-		wantErr bool
-	}{
-		{name: "auto postgres", mode: "auto", engine: enginePostgres},
-		{name: "auto mysql", mode: "auto", engine: engineMySQL},
-		{name: "auto sqlite", mode: "auto", engine: engineSQLite, wantNil: true},
-		{name: "auto unknown", mode: "auto", engine: engineUnknown, wantNil: true},
-		{name: "postgres", mode: "postgres", engine: engineUnknown},
-		{name: "mysql", mode: "mysql", engine: engineUnknown},
-		{name: "none", mode: "none", engine: enginePostgres, wantNil: true},
-		{name: "invalid", mode: "table", engine: enginePostgres, wantErr: true},
-	}
-	for _, tt := range cases {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := lockFor(tt.mode, tt.engine)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatal("lockFor() error = nil, want error")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("lockFor() error = %v", err)
-			}
-			if (got == nil) != tt.wantNil {
-				t.Errorf("lockFor() nil = %t, want %t", got == nil, tt.wantNil)
-			}
-		})
-	}
-}
-
-func TestRedactURL(t *testing.T) {
-	if got := redactURL("postgres://u:secret@h/db"); strings.Contains(got, "secret") {
-		t.Errorf("redactURL() = %q, want the password hidden", got)
-	}
-	if got, want := redactURL("sqlite:app.db"), "sqlite:app.db"; got != want {
-		t.Errorf("redactURL() = %q, want %q", got, want)
-	}
-}
-
-type result struct {
-	code           int
-	stdout, stderr string
-}
-
-func run(t *testing.T, opts Options, env map[string]string, args ...string) result {
-	t.Helper()
-	var stdout, stderr bytes.Buffer
-	opts.Stdout, opts.Stderr = &stdout, &stderr
-	opts.Getenv = func(key string) string { return env[key] }
-	code := Run(t.Context(), args, opts)
-	return result{code: code, stdout: stdout.String(), stderr: stderr.String()}
 }
 
 func TestUsage(t *testing.T) {

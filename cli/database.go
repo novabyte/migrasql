@@ -265,12 +265,3 @@ func lockFor(mode string, e engine) (migrasql.LockFunc, error) {
 		return nil, fmt.Errorf("-lock is %q, want auto, postgres, mysql or none", mode)
 	}
 }
-
-// redactURL hides the password in a URL so it can be shown.
-func redactURL(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil || u.User == nil {
-		return rawURL
-	}
-	return u.Redacted()
-}

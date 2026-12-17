@@ -38,17 +38,9 @@ type cliResult struct {
 
 func runCLI(t *testing.T, databaseURL string, args ...string) cliResult {
 	t.Helper()
+	t.Setenv("DATABASE_URL", databaseURL)
 	var stdout, stderr bytes.Buffer
-	code := cli.Run(t.Context(), args, cli.Options{
-		Stdout: &stdout,
-		Stderr: &stderr,
-		Getenv: func(key string) string {
-			if key == "DATABASE_URL" {
-				return databaseURL
-			}
-			return ""
-		},
-	})
+	code := cli.Run(t.Context(), args, cli.Options{Stdout: &stdout, Stderr: &stderr})
 	return cliResult{code: code, stdout: stdout.String(), stderr: stderr.String()}
 }
 

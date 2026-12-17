@@ -96,8 +96,6 @@ type Options struct {
 	Stdout io.Writer
 	// Stderr receives errors, warnings and help. Nil means os.Stderr.
 	Stderr io.Writer
-	// Getenv reads environment variables. Nil means os.Getenv.
-	Getenv func(string) string
 
 	// now returns the current time, for tests. Nil means time.Now.
 	now func() time.Time
@@ -105,12 +103,52 @@ type Options struct {
 
 // Main runs the command line tool with the program's arguments and exits
 // with its status. An interrupt or termination signal cancels the running
-// command, which still releases the migration lock before exiting.
+// command, which still releases the migration lock before exiting, and a
+// second signal ends the program at once. If the command fails after a
+// signal, the status is 128 plus the signal number, such as 130 for an
+// interrupt, as shells report for a program which a signal ended.
 func Main(opts Options) {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := notifyContext(context.Background())
 	code := Run(ctx, os.Args[1:], opts)
-	stop()
-	os.Exit(code)
+	os.Exit(exitStatus(code, stop()))
+}
+
+// notifyContext returns a context which an interrupt or termination signal
+// cancels, and a function which stops watching for signals and returns the
+// signal which arrived, or nil.
+func notifyContext(parent context.Context) (context.Context, func() os.Signal) {
+	ctx, cancel := context.WithCancel(parent)
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	var received os.Signal
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case received = <-signals:
+			// The command can take up to the library's unlock timeout
+			// to stop, so a second signal gets the default handling,
+			// which ends the program at once.
+			signal.Reset(os.Interrupt, syscall.SIGTERM)
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, func() os.Signal {
+		signal.Stop(signals)
+		cancel()
+		<-done
+		return received
+	}
+}
+
+// exitStatus returns the status to exit with when Run returned code and
+// sig, if not nil, cancelled the command.
+func exitStatus(code int, sig os.Signal) int {
+	if s, ok := sig.(syscall.Signal); ok && code != ExitOK {
+		return 128 + int(s)
+	}
+	return code
 }
 
 type config struct {
@@ -137,7 +175,6 @@ type runner struct {
 	name   string
 	stdout io.Writer
 	stderr io.Writer
-	getenv func(string) string
 	now    func() time.Time
 }
 
@@ -191,21 +228,37 @@ func Run(ctx context.Context, args []string, opts Options) int {
 		ctx, cancel = context.WithTimeout(ctx, r.cfg.timeout)
 		defer cancel()
 	}
-	if err := inv.run(ctx, inv.fs.Args()); err != nil {
+	if err := inv.run(ctx, inv.args); err != nil {
 		var usage *usageError
 		if errors.As(err, &usage) {
 			fmt.Fprintf(r.stderr, "%s %s: %v\n", r.name, inv.cmd.name, err)
 			inv.fs.Usage()
 			return ExitUsage
 		}
+		msg := errorMessage(err)
 		if r.cfg.logFormat == "json" {
-			r.jsonLogger(slog.LevelInfo).Error("command failed", "command", inv.cmd.name, "error", err.Error())
+			r.jsonLogger(slog.LevelInfo).Error("command failed", "command", inv.cmd.name, "error", msg)
 		} else {
-			fmt.Fprintf(r.stderr, "%s %s: %v\n", r.name, inv.cmd.name, err)
+			fmt.Fprintf(r.stderr, "%s %s: %s\n", r.name, inv.cmd.name, msg)
 		}
 		return ExitError
 	}
 	return ExitOK
+}
+
+// libraryPrefix starts the messages of the errors which package migrasql
+// returns.
+const libraryPrefix = "migrasql: "
+
+// errorMessage returns the message of err without libraryPrefix, which the
+// program and command names replace, on each of its lines, as errors.Join
+// puts each joined error on a line.
+func errorMessage(err error) string {
+	lines := strings.Split(err.Error(), "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimPrefix(line, libraryPrefix)
+	}
+	return strings.Join(lines, "\n")
 }
 
 func newRunner(opts Options) *runner {
@@ -216,7 +269,6 @@ func newRunner(opts Options) *runner {
 		name:   cmp.Or(opts.Name, "migrasql"),
 		stdout: opts.Stdout,
 		stderr: opts.Stderr,
-		getenv: opts.Getenv,
 		now:    opts.now,
 	}
 	if m := opts.Migrator; m != nil {
@@ -233,20 +285,19 @@ func newRunner(opts Options) *runner {
 	if r.stderr == nil {
 		r.stderr = os.Stderr
 	}
-	if r.getenv == nil {
-		r.getenv = os.Getenv
-	}
 	if r.now == nil {
 		r.now = time.Now
 	}
 	return r
 }
 
-// invocation is a command line which parsed, ready to run.
+// invocation is a command line which parsed, ready to run with its
+// positional arguments.
 type invocation struct {
-	cmd *command
-	fs  *flag.FlagSet
-	run func(ctx context.Context, args []string) error
+	cmd  *command
+	fs   *flag.FlagSet
+	args []string
+	run  func(ctx context.Context, args []string) error
 }
 
 // parse parses the command line and records which flags it gives. It returns
@@ -287,14 +338,51 @@ func (r *runner) parse(args []string) (*invocation, int) {
 
 	fs := r.commandFlags(*cmd)
 	run := cmd.setup(r, fs)
-	if err := fs.Parse(rest); err != nil {
+	positional, err := parseInterspersed(fs, rest)
+	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil, ExitOK
 		}
 		return nil, ExitUsage
 	}
 	fs.Visit(func(f *flag.Flag) { r.set[f.Name] = true })
-	return &invocation{cmd: cmd, fs: fs, run: run}, ExitOK
+	return &invocation{cmd: cmd, fs: fs, args: positional, run: run}, ExitOK
+}
+
+// parseInterspersed parses args with fs like fs.Parse, except that flags may
+// also follow positional arguments, as in "new NAME -dir db". An argument
+// "--" ends the flags. It returns the positional arguments.
+func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
+	var flags, positional []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			positional = append(positional, args[i+1:]...)
+			i = len(args)
+		case len(arg) < 2 || arg[0] != '-':
+			positional = append(positional, arg)
+		default:
+			flags = append(flags, arg)
+			// Like the flag package, a flag which is not a boolean and has
+			// no "=value" takes the next argument as its value, even if
+			// that starts with a dash.
+			name := strings.TrimPrefix(arg[1:], "-")
+			if f := fs.Lookup(name); f != nil && !isBoolFlag(f) && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+		}
+	}
+	if err := fs.Parse(flags); err != nil {
+		return nil, err
+	}
+	return positional, nil
+}
+
+func isBoolFlag(f *flag.Flag) bool {
+	b, ok := f.Value.(interface{ IsBoolFlag() bool })
+	return ok && b.IsBoolFlag()
 }
 
 // globalFlags registers the flags every command accepts. The defaults are the
@@ -307,6 +395,9 @@ func (r *runner) globalFlags(fs *flag.FlagSet) {
 		tableUsage += " (default " + migrasql.DefaultTable + ")"
 	}
 	fs.StringVar(&c.url, "url", c.url, "database `URL`, such as postgres://user:pass@host/db, mysql://user:pass@host/db or sqlite:path.db (default $"+defaultURLEnv+")")
+	// Help would show a -url given before the command as the default,
+	// secrets included.
+	fs.Lookup("url").DefValue = ""
 	fs.StringVar(&c.urlEnv, "url-env", c.urlEnv, "environment variable which holds the database URL when -url is not given")
 	fs.StringVar(&c.driver, "driver", c.driver, "database/sql `driver` name, chosen from the URL scheme when empty; a postgres, mysql or sqlite URL is converted for it, others are passed to it unchanged")
 	fs.StringVar(&c.dir, "dir", c.dir, "`directory` of migration files")
@@ -410,7 +501,7 @@ func (r *runner) databaseURL() string {
 	if r.cfg.url != "" {
 		return r.cfg.url
 	}
-	return r.getenv(r.cfg.urlEnv)
+	return os.Getenv(r.cfg.urlEnv)
 }
 
 // migrator returns the Migrator for a command, which prints progress, and a
@@ -483,7 +574,9 @@ func (r *runner) migrator(ctx context.Context) (*migrasql.Migrator, func(), erro
 		handle, err = sql.Open(db.driver, db.dsn)
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("open %s: %w", redactURL(rawURL), err)
+		// Neither the URL nor the data source name is shown, since either
+		// can hold secrets, even when it cannot be parsed.
+		return nil, nil, fmt.Errorf("open the database: %w", err)
 	}
 	m.DB = handle
 	return &m, func() { handle.Close() }, nil
@@ -514,12 +607,17 @@ func (r *runner) jsonLogger(level slog.Level) *slog.Logger {
 }
 
 func (r *runner) printEvent(event migrasql.Event) {
-	verb := map[[2]bool]string{
-		{false, false}: "applying",
-		{true, false}:  "rolling back",
-		{false, true}:  "marking applied",
-		{true, true}:   "marking not applied",
-	}[[2]bool{event.Direction == migrasql.Down, event.Marked}]
+	var verb string
+	switch {
+	case event.Direction == migrasql.Down && event.Marked:
+		verb = "marking not applied"
+	case event.Direction == migrasql.Down:
+		verb = "rolling back"
+	case event.Marked:
+		verb = "marking applied"
+	default:
+		verb = "applying"
+	}
 	indent := ""
 	if r.cfg.verbose {
 		indent = "  "
@@ -615,20 +713,18 @@ func (r *runner) execCommand(fs *flag.FlagSet, direction migrasql.MigrationDirec
 		}
 		defer closeDB()
 
-		if sel.dryRun {
+		var done []*migrasql.Migration
+		switch {
+		case sel.dryRun:
 			m.OnEvent = nil
-			planned, err := m.Plan(ctx, direction, opts)
-			if err != nil {
+			if done, err = m.Plan(ctx, direction, opts); err != nil {
 				return err
 			}
-			r.printPlan(planned, direction)
+			r.printPlan(done, direction)
 			return nil
-		}
-
-		var done []*migrasql.Migration
-		if mark {
+		case mark:
 			done, err = m.Mark(ctx, direction, opts)
-		} else {
+		default:
 			done, err = m.Exec(ctx, direction, opts)
 		}
 		if err != nil {

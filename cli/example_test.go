@@ -45,6 +45,9 @@ func Example_subcommand() {
 
 	if len(os.Args) > 1 && os.Args[1] == "migrate" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		// After the first signal, which stops the command, a second one
+		// ends the program at once.
+		context.AfterFunc(ctx, stop)
 		code := cli.Run(ctx, os.Args[2:], cli.Options{
 			Name:     "app migrate",
 			Migrator: migrator,
