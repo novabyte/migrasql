@@ -405,6 +405,13 @@ func TestAppliedRecordChanged(t *testing.T) {
 }
 
 func TestMigrationChecksum(t *testing.T) {
+	// Applied migrations keep the checksum they were recorded with, so a
+	// change to how it is computed would report every one of them as changed.
+	const fixed = "aeca488a5d2f08aaf6b7ba5c53bba80641becb4f7f71cf878bb2a58b704649c3"
+	if got := (&Migration{UpStatements: []string{"CREATE TABLE a (id int)", "INSERT INTO a VALUES ('x;y')"}}).Checksum(); got != fixed {
+		t.Errorf("Checksum() = %s, want %s", got, fixed)
+	}
+
 	cases := []struct {
 		name string
 		a, b []string
@@ -421,14 +428,32 @@ func TestMigrationChecksum(t *testing.T) {
 			if (a == b) != tt.want {
 				t.Errorf("Checksum() equal = %t, want %t", a == b, tt.want)
 			}
-			if len(a) != 64 || strings.Trim(a, "0123456789abcdef") != "" {
-				t.Errorf("Checksum() = %q, want 64 lowercase hex digits", a)
-			}
 		})
 	}
 	down := &Migration{UpStatements: []string{"SELECT 1"}, DownStatements: []string{"SELECT 2"}}
 	if down.Checksum() != (&Migration{UpStatements: []string{"SELECT 1"}}).Checksum() {
 		t.Error("Checksum() depends on DownStatements, want only UpStatements")
+	}
+
+	files := []struct {
+		name  string
+		input string
+		same  bool
+	}{
+		{name: "file", input: "-- +migrate Up\nCREATE TABLE a (id int);\nINSERT INTO a VALUES ('x;y');\n", same: true},
+		{name: "comments and whitespace outside strings", input: "-- +migrate Up\n-- Create a.\nCREATE  TABLE a\n\t(id int); /* seed it */\nINSERT INTO a   VALUES ('x;y'); -- done\n", same: true},
+		{name: "whitespace inside a string", input: "-- +migrate Up\nCREATE TABLE a (id int);\nINSERT INTO a VALUES ('x; y');\n"},
+	}
+	for _, tt := range files {
+		t.Run(tt.name, func(t *testing.T) {
+			migration, err := parseMigration("001_a.sql", tt.input)
+			if err != nil {
+				t.Fatalf("parseMigration() error = %v", err)
+			}
+			if got := migration.Checksum(); (got == fixed) != tt.same {
+				t.Errorf("Checksum() of %q = %s, want it the same as %s = %t", migration.UpStatements, got, fixed, tt.same)
+			}
+		})
 	}
 }
 

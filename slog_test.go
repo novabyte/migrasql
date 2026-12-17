@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"log"
 	"log/slog"
 	"maps"
 	"slices"
@@ -172,5 +173,23 @@ func TestLogEventsLevel(t *testing.T) {
 	}
 	if want := []string{"migration started", "migration completed"}; !slices.Equal(msgs, want) {
 		t.Errorf("messages = %q, want %q", msgs, want)
+	}
+}
+
+func TestLogEventsDefaultLogger(t *testing.T) {
+	var buf bytes.Buffer
+	// slog.SetDefault also redirects the log package, which restoring the
+	// old default does not undo, so restore that too.
+	logger, writer, flags := slog.Default(), log.Writer(), log.Flags()
+	t.Cleanup(func() {
+		slog.SetDefault(logger)
+		log.SetOutput(writer)
+		log.SetFlags(flags)
+	})
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+
+	LogEvents(nil)(Event{Kind: EventStarted, Migration: &Migration{ID: "001_a.sql"}})
+	if got := buf.String(); !strings.Contains(got, `msg="migration started" migration=001_a.sql`) {
+		t.Errorf("default logger output = %q, want the started migration", got)
 	}
 }
