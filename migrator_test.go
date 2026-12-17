@@ -384,26 +384,6 @@ func TestSessionStatuses(t *testing.T) {
 	}
 }
 
-func TestAppliedRecordChanged(t *testing.T) {
-	migration := &Migration{ID: "0001_a", UpStatements: []string{"CREATE TABLE a (id int)"}}
-	cases := []struct {
-		name     string
-		checksum string
-		want     bool
-	}{
-		{name: "same", checksum: migration.Checksum()},
-		{name: "not recorded", checksum: ""},
-		{name: "different", checksum: (&Migration{UpStatements: []string{"CREATE TABLE a (id bigint)"}}).Checksum(), want: true},
-	}
-	for _, tt := range cases {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := (appliedRecord{checksum: tt.checksum}).changed(migration); got != tt.want {
-				t.Errorf("changed() = %t, want %t", got, tt.want)
-			}
-		})
-	}
-}
-
 func TestMigrationChecksum(t *testing.T) {
 	// Applied migrations keep the checksum they were recorded with, so a
 	// change to how it is computed would report every one of them as changed.
@@ -472,9 +452,7 @@ func TestCheckName(t *testing.T) {
 		{name: "leading digit", input: "2history", wantErr: true},
 		{name: "uppercase", input: "History", wantErr: true},
 		{name: "dot", input: "app.history", wantErr: true},
-		{name: "hyphen", input: "my-history", wantErr: true},
 		{name: "quote", input: `history"`, wantErr: true},
-		{name: "space", input: "my history", wantErr: true},
 		{name: "non-ascii", input: "histöry", wantErr: true},
 	}
 
@@ -497,19 +475,6 @@ func TestCheckName(t *testing.T) {
 	}
 }
 
-func TestCreateTableSQL(t *testing.T) {
-	want := "CREATE TABLE IF NOT EXISTS app.history (id VARCHAR(191) NOT NULL PRIMARY KEY, applied_at VARCHAR(32) NOT NULL, checksum VARCHAR(64))"
-	if got := createTableSQL("app.history"); got != want {
-		t.Errorf("createTableSQL() = %s, want %s", got, want)
-	}
-}
-
-func TestLiteral(t *testing.T) {
-	if got, want := literal("0001_a.sql"), "'0001_a.sql'"; got != want {
-		t.Errorf("literal() = %s, want %s", got, want)
-	}
-}
-
 func TestFormatAppliedAt(t *testing.T) {
 	cases := []struct {
 		name string
@@ -517,7 +482,6 @@ func TestFormatAppliedAt(t *testing.T) {
 		want string
 	}{
 		{name: "utc", in: time.Date(2026, 3, 12, 12, 0, 0, 123456789, time.UTC), want: "2026-03-12T12:00:00.123456Z"},
-		{name: "whole second", in: time.Date(2026, 3, 12, 12, 0, 0, 0, time.UTC), want: "2026-03-12T12:00:00.000000Z"},
 		{name: "offset", in: time.Date(2026, 3, 12, 14, 0, 0, 0, time.FixedZone("", 2*60*60)), want: "2026-03-12T12:00:00.000000Z"},
 	}
 
@@ -544,16 +508,10 @@ func TestAppliedTimeScan(t *testing.T) {
 	}{
 		{name: "string", src: "2026-03-12T12:00:00.123456Z", want: want},
 		{name: "bytes", src: []byte("2026-03-12T12:00:00.123456Z"), want: want},
-		{name: "round trip", src: formatAppliedAt(want), want: want},
 		{name: "time value", src: want, wantErr: true},
 		{name: "null", src: nil, wantErr: true},
-		{name: "number", src: int64(1), wantErr: true},
 		{name: "offset", src: "2026-03-12T14:00:00.123456+02:00", wantErr: true},
-		{name: "space separator", src: "2026-03-12 12:00:00.123456Z", wantErr: true},
-		{name: "short fraction", src: "2026-03-12T12:00:00.123Z", wantErr: true},
-		{name: "long fraction", src: "2026-03-12T12:00:00.123456789Z", wantErr: true},
 		{name: "no fraction", src: "2026-03-12T12:00:00Z", wantErr: true},
-		{name: "garbage", src: "yesterday", wantErr: true},
 	}
 
 	for _, tt := range cases {

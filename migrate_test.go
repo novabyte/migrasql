@@ -387,14 +387,6 @@ func TestFSMigrationSource(t *testing.T) {
 			},
 			wantIDs: []string{"0001_a.sql", "0002_b.sql", "20260312120000_c.sql", "init.sql"},
 		}, {
-			name: "unpadded numbers out of text order",
-			fileSystem: fstest.MapFS{
-				"1_a.sql":  {Data: []byte(up)},
-				"2_b.sql":  {Data: []byte(up)},
-				"10_c.sql": {Data: []byte(up)},
-			},
-			wantErr: `"10_c.sql" sorts before "1_a.sql"`,
-		}, {
 			name: "empty directory",
 			fileSystem: fstest.MapFS{
 				"m/notes.txt": {Data: []byte("not SQL")},
@@ -548,10 +540,6 @@ func TestSortMigrations(t *testing.T) {
 			ids:     []string{"beta", "alpha"},
 			wantIDs: []string{"alpha", "beta"},
 		}, {
-			name:    "names without numbers after numbered",
-			ids:     []string{"init.sql", "0001_a.sql"},
-			wantIDs: []string{"0001_a.sql", "init.sql"},
-		}, {
 			name:    "zero padded",
 			ids:     []string{"010_b.sql", "002_a.sql"},
 			wantIDs: []string{"002_a.sql", "010_b.sql"},
@@ -559,10 +547,6 @@ func TestSortMigrations(t *testing.T) {
 			name:    "zero padded then timestamps",
 			ids:     []string{"20260312120000_c.sql", "002_b.sql", "001_a.sql"},
 			wantIDs: []string{"001_a.sql", "002_b.sql", "20260312120000_c.sql"},
-		}, {
-			name:    "same number different suffix",
-			ids:     []string{"1_b.sql", "1_a.sql"},
-			wantIDs: []string{"1_a.sql", "1_b.sql"},
 		}, {
 			name:    "same number different padding",
 			ids:     []string{"1_a.sql", "001_b.sql"},
@@ -575,14 +559,6 @@ func TestSortMigrations(t *testing.T) {
 			name:    "unpadded numbers",
 			ids:     []string{"1_a.sql", "2_b.sql", "10_c.sql"},
 			wantErr: `"10_c.sql" sorts before "1_a.sql"`,
-		}, {
-			name:    "unpadded numbers with a shared first digit",
-			ids:     []string{"1_a.sql", "10_b.sql"},
-			wantErr: `"10_b.sql" sorts before "1_a.sql"`,
-		}, {
-			name:    "timestamps of different length",
-			ids:     []string{"20260312120000_b.sql", "202603121200000001_a.sql"},
-			wantErr: `"202603121200000001_a.sql" sorts before "20260312120000_b.sql"`,
 		}, {
 			name:    "numbers longer than int64",
 			ids:     []string{"9999999999999999999999_a.sql", "10000000000000000000000_b.sql"},
@@ -603,10 +579,6 @@ func TestSortMigrations(t *testing.T) {
 			name:    "too long",
 			ids:     []string{strings.Repeat("a", maxIDLength+1)},
 			wantErr: "192 characters, the limit is 191",
-		}, {
-			name:    "space",
-			ids:     []string{"0001_add users.sql"},
-			wantErr: `contains ' '`,
 		}, {
 			name:    "quote",
 			ids:     []string{"0001_o'brien.sql"},

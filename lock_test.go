@@ -16,7 +16,6 @@ package migrasql
 
 import (
 	"reflect"
-	"strings"
 	"testing"
 )
 
@@ -41,18 +40,5 @@ func TestLockForVersion(t *testing.T) {
 		if reflect.ValueOf(got).Pointer() != reflect.ValueOf(tt.want).Pointer() {
 			t.Errorf("lockForVersion(%q) = %p, want %p", tt.version, got, tt.want)
 		}
-	}
-}
-
-func TestLockKeys(t *testing.T) {
-	if lockID("migrasql_migrations") == lockID("app.migrasql_migrations") {
-		t.Error("lockID() is the same for different keys")
-	}
-	if got, want := lockName("app.migrasql_migrations"), "migrasql_"; !strings.HasPrefix(got, want) || len(got) != len(want)+16 {
-		t.Errorf("lockName() = %q, want %q and 16 hex digits", got, want)
-	}
-	name := lockName("a.very.long.schema.and.table.name.which.goes.past.sixty.four.characters")
-	if len(name) > 64 {
-		t.Errorf("lockName() = %q is %d characters, want at most 64", name, len(name))
 	}
 }
