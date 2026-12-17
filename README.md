@@ -16,6 +16,8 @@ migrasql
 - [Library](#library)
 - [In your application](#in-your-application)
 - [How it works](#how-it-works)
+- [Database notes](#database-notes)
+- [Development](#development)
 
 ## Install
 
@@ -351,6 +353,150 @@ To make a changed migration an error instead, pass `-reject-changed` (`Migrator.
 **Session state.** Statements in a `notransaction` migration can change settings for the rest of the session. If a run includes one, migrasql closes the connection at the end of the run instead of returning it to the pool, so those settings don't reach your application's later queries.
 - Within the run, the settings still apply to the migrations after it, so reset them at the end of the migration.
 - For an in-memory SQLite database, set `Migrator.ReuseConnection`, because closing the connection deletes the database.
+
+## Database notes
+
+### PostgreSQL
+
+**Statements which need `notransaction`.** PostgreSQL refuses to run these inside a transaction block, and `migrasql validate` and `pgcheck.Check` warn about them:
+- `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`, `REINDEX ... CONCURRENTLY`
+- `REINDEX SCHEMA`, `REINDEX DATABASE`, `REINDEX SYSTEM`
+- `ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY`
+- `VACUUM`, and `CLUSTER` without a table name
+- `CREATE DATABASE`, `DROP DATABASE`, `ALTER DATABASE ... SET TABLESPACE`
+- `CREATE TABLESPACE`, `DROP TABLESPACE`
+- `CREATE SUBSCRIPTION` (unless `create_slot = false`), `DROP SUBSCRIPTION`
+- `ALTER SYSTEM`
+
+The check reads each statement's keywords, so it can't see statements run by a `DO` block or a function, or ones refused only for some tables, such as `REINDEX TABLE` of a partitioned table.
+
+Put each one in its own migration marked `notransaction`. If `CREATE INDEX CONCURRENTLY` fails, it leaves an invalid index behind, so make the migration safe to run again:
+
+```sql
+-- +migrate Up notransaction
+DROP INDEX CONCURRENTLY IF EXISTS users_email_idx;
+CREATE INDEX CONCURRENTLY users_email_idx ON users (email);
+
+-- +migrate Down notransaction
+DROP INDEX CONCURRENTLY IF EXISTS users_email_idx;
+```
+
+**Lock timeouts.** A migration that waits for a busy table can block every query queued behind it. Set a limit inside the migration's transaction:
+
+```sql
+-- +migrate Up
+SET LOCAL lock_timeout = '5s';
+ALTER TABLE users ADD COLUMN email text;
+```
+
+Use `SET LOCAL`, not `SET`. A plain `SET` lasts for the rest of the session, which includes later migrations in the same run and, for an application, the connection after it returns to the pool. The same goes for `search_path` and `role`.
+
+A `notransaction` migration has no transaction for `SET LOCAL`, so use `SET` and `RESET` the setting at the end:
+
+```sql
+-- +migrate Up notransaction
+SET statement_timeout = 0;
+DROP INDEX CONCURRENTLY IF EXISTS users_email_idx;
+CREATE INDEX CONCURRENTLY users_email_idx ON users (email);
+RESET statement_timeout;
+```
+
+**Schemas.** Without `-schema`, the history table goes in the first schema of the `search_path`. If migrations change `search_path`, set `-schema` (`Migrator.Schema`) so the history table always stays in the same place.
+
+**Connection poolers.** The advisory lock needs one server session for the whole run. Connect directly or through a session-mode pool, not a transaction-mode pool:
+- PgBouncer with `pool_mode=transaction`
+- Supabase's port 6543
+- Neon's `-pooler` host
+
+migrasql sends the lock statements and migration SQL without bind parameters, so they also work through poolers which don't support prepared statements.
+
+**Compatible databases** (best effort, not tested in CI):
+- **Amazon RDS and Aurora, Cloud SQL, AlloyDB, Neon, Supabase, TimescaleDB, Citus:** these behave like PostgreSQL. Follow the pooler note above.
+- **CockroachDB:** `pg_advisory_lock` is accepted but locks nothing, so don't run two migrators at once. Schema changes run as background jobs, and transactions may need to be retried when they fail with SQLSTATE 40001.
+- **YugabyteDB:** advisory locks need a recent version with the feature enabled. Otherwise use `-lock none` and run one migrator at a time.
+- **Amazon Redshift and Aurora DSQL:** not supported. They have no advisory locks, and DSQL doesn't allow DDL and DML in one transaction.
+
+### MySQL and MariaDB
+
+**DDL is not transactional.** MySQL and MariaDB commit each DDL statement as it runs. A migration which fails part way through can leave earlier statements applied, even without `notransaction`. Keep each migration to one DDL statement where you can.
+
+> [!NOTE]
+> **MySQL users:** write comments in migration files with `--` (followed by a space, as MySQL requires) rather than `#`. A `#` comment is only recognised when it starts its own line. A `#` comment after SQL on the same line, such as `id int, # the key`, is passed through as SQL and can comment out the rest of the statement, or cause a parse error if the comment contains an apostrophe.
+>
+> ```sql
+> CREATE TABLE users (
+>   id int, -- the primary key
+>   name text
+> );
+> ```
+
+**Quotes inside strings:** write a single quote inside a string as two single quotes (`''`), not with a backslash (`\'`). migrasql reads strings the standard SQL way, which Postgres and SQLite also use, so `'user\'s'` is read as the string `'user\'` followed by `s'`. That causes a parse error or splits the statement in the wrong place. MySQL accepts `''` in every SQL mode.
+
+```sql
+ALTER TABLE users MODIFY email varchar(255) COMMENT 'the user''s login email';
+```
+
+**Names in backticks** are read as quoted names, so they may contain `;`, `--` or quotes. This applies on every database, so a PostgreSQL operator whose name contains a backtick isn't supported.
+
+**Stored programs:** write procedures, functions, triggers and events with ordinary `;` separators. The `DELIMITER` command belongs to the `mysql` command-line client and isn't SQL, so it is an error in a migration file. If the body is a single `IF`, `WHILE`, `LOOP`, `REPEAT` or `FOR` statement, wrap it in `BEGIN ... END`, otherwise its first `;` ends the statement:
+
+```sql
+CREATE TRIGGER users_default_name BEFORE INSERT ON users FOR EACH ROW
+BEGIN
+  IF NEW.name IS NULL THEN SET NEW.name = 'unknown'; END IF;
+END;
+```
+
+### SQLite
+
+**Rebuilding a table:** SQLite's `ALTER TABLE` can only rename a table, and rename, add or drop a column. Other changes, such as changing a column's type, `NOT NULL` or constraints, need the table rebuilt: create a new table, copy the rows into it, drop the old table and rename the new one, as described under "Making Other Kinds Of Table Schema Changes" in the SQLite `ALTER TABLE` documentation.
+
+Turn foreign keys off for the rebuild. Otherwise dropping the old table deletes its rows first, which runs any `ON DELETE CASCADE` actions in other tables. `PRAGMA foreign_keys` has no effect inside a transaction, so mark the migration `notransaction` and start and commit the transaction yourself:
+
+```sql
+-- +migrate Up notransaction
+PRAGMA foreign_keys = OFF;
+BEGIN;
+CREATE TABLE users_new (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO users_new (id, name, email) SELECT id, name, coalesce(email, '') FROM users;
+DROP TABLE users;
+ALTER TABLE users_new RENAME TO users;
+CREATE INDEX users_name_idx ON users (name);
+COMMIT;
+PRAGMA foreign_keys = ON;
+```
+
+- Dropping the old table also drops its indexes and triggers, so create them again after the rename, and check any views which use the table.
+- `PRAGMA foreign_key_check` reports problems as rows, which migrasql does not read. Run it yourself after the migration, for example in the `sqlite3` shell or a test.
+- migrasql records the migration in its history table after your `COMMIT`, outside your transaction. If the process stops between the two, the rebuild is applied but not recorded.
+- If a statement fails, migrasql closes the connection the migration ran on rather than returning it to the `*sql.DB` pool, so your open transaction is rolled back and the `PRAGMA` setting doesn't carry over to later queries. It also closes the connection at the end of a run which succeeded. For an in-memory database, closing the connection also discards the database, so set `Migrator.ReuseConnection` to keep it after a successful run.
+
+## Development
+
+The repository has three Go modules:
+
+| Module | Contents |
+|---|---|
+| `.` | The library and packages `cli` and `pgcheck`. No dependencies. |
+| `cmd/migrasql` | The ready-made tool, with pgx. |
+| `tests` | Mocked and real-database tests, with their test-only dependencies. |
+
+```sh
+go test ./...                    # library, parser, cli and pgcheck
+(cd tests && go test ./...)      # mocked tests, plus SQLite and CLI tests against real databases
+
+# Real PostgreSQL and MySQL tests run when these are set:
+export MIGRASQL_TEST_POSTGRES_URL='postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable'
+export MIGRASQL_TEST_MYSQL_DSN='root:secret@tcp(127.0.0.1:3306)/'
+```
+
+With [Task](https://taskfile.dev) installed:
+- `task` checks formatting, vets and tests every module.
+- `task fuzz` fuzzes the SQL parser.
 
 ## License
 
