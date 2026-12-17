@@ -118,7 +118,7 @@ func TestIntegrationCLI(t *testing.T) {
 			t.Fatalf("redo = %d\n%s\n%s", got.code, got.stdout, got.stderr)
 		}
 
-		got = runCLI(t, databaseURL, "-dir", e.dir, "reset")
+		got = runCLI(t, databaseURL, "-dir", e.dir, "reset", "-yes")
 		if got.code != cli.ExitOK || strings.Count(got.stdout, "rolling back") != n || strings.Count(got.stdout, "applying") != n {
 			t.Fatalf("reset = %d\n%s\n%s", got.code, got.stdout, got.stderr)
 		}
@@ -148,6 +148,46 @@ func TestIntegrationCLI(t *testing.T) {
 		got = runCLI(t, databaseURL, "-dir", e.dir, "unmark", "-all")
 		if got.code != cli.ExitOK || strings.Count(got.stdout, "marking not applied") != 2 {
 			t.Fatalf("unmark -all = %d\n%s\n%s", got.code, got.stdout, got.stderr)
+		}
+	})
+}
+
+// TestIntegrationCLIRedoOutOfOrder checks that redo refuses, before rolling
+// anything back, when applying the last migration again would first apply a
+// pending migration which sorts before it, and that it can redo a migration
+// which was applied out of order.
+func TestIntegrationCLIRedoOutOfOrder(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, e engine) {
+		_, databaseURL := e.open(t)
+		dir := t.TempDir()
+		write := func(id, table string) {
+			t.Helper()
+			source := "-- +migrate Up\nCREATE TABLE " + table + " (id INTEGER PRIMARY KEY);\n\n-- +migrate Down\nDROP TABLE " + table + ";\n"
+			if err := os.WriteFile(filepath.Join(dir, id), []byte(source), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write("001_a.sql", "redo_a")
+		write("003_c.sql", "redo_c")
+		if got := runCLI(t, databaseURL, "-dir", dir, "up"); got.code != cli.ExitOK {
+			t.Fatalf("up = %d\n%s\n%s", got.code, got.stdout, got.stderr)
+		}
+		write("002_b.sql", "redo_b")
+
+		got := runCLI(t, databaseURL, "-dir", dir, "redo")
+		if got.code != cli.ExitError || got.stdout != "" || !strings.Contains(got.stderr, `applying 003_c.sql again would apply ["002_b.sql"] first`) {
+			t.Errorf("redo with a pending migration before the last = %d\n%s\n%s", got.code, got.stdout, got.stderr)
+		}
+		if states := statusJSON(t, databaseURL, dir); states["003_c.sql"] != "applied" || states["002_b.sql"] != "pending" {
+			t.Errorf("status after the refused redo = %v, want 003_c.sql still applied", states)
+		}
+
+		if got := runCLI(t, databaseURL, "-dir", dir, "-allow-out-of-order", "up"); got.code != cli.ExitOK {
+			t.Fatalf("up -allow-out-of-order = %d\n%s\n%s", got.code, got.stdout, got.stderr)
+		}
+		got = runCLI(t, databaseURL, "-dir", dir, "redo")
+		if got.code != cli.ExitOK || !strings.Contains(got.stdout, "rolling back 002_b.sql") || !strings.Contains(got.stdout, "applying 002_b.sql") {
+			t.Errorf("redo of a migration applied out of order = %d\n%s\n%s", got.code, got.stdout, got.stderr)
 		}
 	})
 }

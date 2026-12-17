@@ -166,7 +166,7 @@ func commands() []command {
 	return []command{
 		{name: "up", summary: "Apply pending migrations", setup: (*runner).upCommand},
 		{name: "down", summary: "Roll back the last applied migration, or more with -n, -to or -all", setup: (*runner).downCommand},
-		{name: "redo", summary: "Roll back the last applied migration and apply it again", setup: (*runner).redoCommand},
+		{name: "redo", summary: "Roll back the last applied migration and apply it again, even if it was applied out of order", setup: (*runner).redoCommand},
 		{name: "reset", summary: "Roll back every applied migration, then apply every migration", setup: (*runner).resetCommand},
 		{name: "status", summary: "Show applied, pending and missing migrations", setup: (*runner).statusCommand},
 		{name: "mark", summary: "Record pending migrations as applied without running them", setup: (*runner).markCommand},
@@ -578,20 +578,20 @@ func (s *selection) register(fs *flag.FlagSet, direction migrasql.MigrationDirec
 	}
 }
 
-func (s *selection) options(fs *flag.FlagSet, direction migrasql.MigrationDirection) (migrasql.ExecOptions, error) {
-	if s.max < 0 {
-		return migrasql.ExecOptions{}, usagef("-n is %d, want zero or more", s.max)
+// options returns the ExecOptions for the flags, given the names of the flags
+// on the command line.
+func (s *selection) options(direction migrasql.MigrationDirection, given map[string]bool) (migrasql.ExecOptions, error) {
+	// The library takes a Max of zero to mean no limit, so an explicit
+	// -n 0 would roll back every migration.
+	if given["n"] && s.max < 1 {
+		return migrasql.ExecOptions{}, usagef("-n is %d, want 1 or more", s.max)
 	}
 	opts := migrasql.ExecOptions{Max: s.max, Target: s.target}
 	if direction == migrasql.Down {
-		nSet := false
-		fs.Visit(func(f *flag.Flag) { nSet = nSet || f.Name == "n" })
 		switch {
-		case s.all && (nSet || s.target != ""):
+		case s.all && (given["n"] || s.target != ""):
 			return opts, usagef("-all cannot be combined with -n or -to")
-		case s.all:
-			opts.Max = 0
-		case s.target != "" && !nSet:
+		case s.all, s.target != "" && !given["n"]:
 			opts.Max = 0
 		}
 	}
@@ -605,7 +605,7 @@ func (r *runner) execCommand(fs *flag.FlagSet, direction migrasql.MigrationDirec
 		if err := noArgs(args); err != nil {
 			return err
 		}
-		opts, err := sel.options(fs, direction)
+		opts, err := sel.options(direction, r.set)
 		if err != nil {
 			return err
 		}
@@ -695,6 +695,10 @@ func (r *runner) redoCommand(*flag.FlagSet) func(context.Context, []string) erro
 			return err
 		}
 		defer closeDB()
+		// Applying a migration again is not out of order, even if a later
+		// one was applied before it, and the checks below make sure that
+		// only that migration is applied. Down ignores AllowOutOfOrder.
+		m.AllowOutOfOrder = true
 
 		down, err := m.Plan(ctx, migrasql.Down, migrasql.ExecOptions{Max: 1})
 		if err != nil {
@@ -705,6 +709,17 @@ func (r *runner) redoCommand(*flag.FlagSet) func(context.Context, []string) erro
 			return nil
 		}
 		id := down[0].ID
+		// While id is applied, planning up to it finds the pending
+		// migrations which applying it again would apply first. Refusing
+		// before the rollback leaves the database as it was.
+		before, err := m.Plan(ctx, migrasql.Up, migrasql.ExecOptions{Target: id})
+		if err != nil {
+			return err
+		}
+		if len(before) > 0 {
+			return fmt.Errorf("applying %s again would apply %q first, run up to apply pending migrations", id, ids(before))
+		}
+
 		up := migrasql.ExecOptions{Target: id, Max: 1}
 		done, err := m.Exec(ctx, migrasql.Down, migrasql.ExecOptions{Max: 1})
 		if err != nil {
@@ -718,17 +733,21 @@ func (r *runner) redoCommand(*flag.FlagSet) func(context.Context, []string) erro
 			return err
 		}
 		if len(planned) != 1 || planned[0].ID != id {
-			return fmt.Errorf("%s was rolled back but applying it again would apply %q first, run up to apply pending migrations", id, ids(planned))
+			return fmt.Errorf("%s was rolled back but applying it again would apply %q first, another migrator may be running; run up to apply pending migrations", id, ids(planned))
 		}
 		_, err = m.Exec(ctx, migrasql.Up, up)
 		return err
 	}
 }
 
-func (r *runner) resetCommand(*flag.FlagSet) func(context.Context, []string) error {
+func (r *runner) resetCommand(fs *flag.FlagSet) func(context.Context, []string) error {
+	confirmed := fs.Bool("yes", false, "confirm rolling back every applied migration")
 	return func(ctx context.Context, args []string) error {
 		if err := noArgs(args); err != nil {
 			return err
+		}
+		if !*confirmed {
+			return usagef("-yes is required to confirm rolling back every applied migration, which can delete data")
 		}
 		m, closeDB, err := r.migrator(ctx)
 		if err != nil {
