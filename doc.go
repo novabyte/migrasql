@@ -1,3 +1,6 @@
+// Copyright 2026 Chris Molozian, and migrasql Authors.
+// SPDX-License-Identifier: Apache-2.0
+
 /*
 Package migrasql applies SQL schema migrations with database/sql. It has no
 dependencies beyond the standard library, and works with any driver for

@@ -1,16 +1,5 @@
-// Copyright 2026 Christopher Molozian, and contributors.
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-// http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// Copyright 2026 Chris Molozian, and migrasql Authors.
+// SPDX-License-Identifier: Apache-2.0
 
 package tests
 
@@ -174,6 +163,10 @@ func TestIntegrationCLIRedoOutOfOrder(t *testing.T) {
 			t.Errorf("status after the refused redo = %v, want 003_c.sql still applied", states)
 		}
 
+		got = runCLI(t, databaseURL, "-dir", dir, "up")
+		if got.code != cli.ExitError || !strings.Contains(got.stderr, `pending migration "002_b.sql" is out of order`) || !strings.Contains(got.stderr, "pass -allow-out-of-order to apply it") {
+			t.Errorf("up with a migration out of order = %d\n%s\n%s", got.code, got.stdout, got.stderr)
+		}
 		if got := runCLI(t, databaseURL, "-dir", dir, "-allow-out-of-order", "up"); got.code != cli.ExitOK {
 			t.Fatalf("up -allow-out-of-order = %d\n%s\n%s", got.code, got.stdout, got.stderr)
 		}
@@ -215,7 +208,7 @@ func TestIntegrationCLIRejectChanged(t *testing.T) {
 			t.Errorf("status -reject-changed = %d\n%s\n%s", got.code, got.stdout, got.stderr)
 		}
 		got = runCLI(t, databaseURL, "-reject-changed", "-dir", dir, "up")
-		if got.code != cli.ExitError || !strings.Contains(got.stderr, `applied migration "001_a.sql" was changed`) {
+		if got.code != cli.ExitError || !strings.Contains(got.stderr, `applied migration "001_a.sql" was changed`) || !strings.Contains(got.stderr, "pass -reject-changed=false to only warn") {
 			t.Errorf("-reject-changed up = %d\n%s\n%s", got.code, got.stdout, got.stderr)
 		}
 		got = runCLI(t, databaseURL, "-dir", dir, "up")

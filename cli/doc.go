@@ -1,3 +1,6 @@
+// Copyright 2026 Chris Molozian, and migrasql Authors.
+// SPDX-License-Identifier: Apache-2.0
+
 /*
 Package cli is the migrasql command line tool, as a library. It has no
 dependencies beyond the standard library and migrasql, and opens databases

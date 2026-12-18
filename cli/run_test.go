@@ -1,16 +1,5 @@
-// Copyright 2026 Christopher Molozian, and contributors.
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-// http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// Copyright 2026 Chris Molozian, and migrasql Authors.
+// SPDX-License-Identifier: Apache-2.0
 
 package cli
 
@@ -104,10 +93,29 @@ func TestRun(t *testing.T) {
 			}
 		})
 	}
+}
 
-	joined := errors.Join(errors.New("migrasql: up 001_a.sql: failed"), errors.New("migrasql: unlock: failed"))
-	if got, want := errorMessage(joined), "up 001_a.sql: failed\nunlock: failed"; got != want {
-		t.Errorf("errorMessage() = %q, want %q", got, want)
+// TestErrorMessage checks the text of a failed command, which lacks the
+// library's prefix and names flags rather than the Migrator settings.
+func TestErrorMessage(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "joined", err: errors.Join(errors.New("migrasql: up 001_a.sql: failed"), errors.New("migrasql: unlock: failed")), want: "up 001_a.sql: failed\nunlock: failed"},
+		{name: "changed", err: fmt.Errorf("migrasql: applied migration %q was %w; restore it, or unset RejectChanged to only warn", "001_a.sql", migrasql.ErrChanged), want: `applied migration "001_a.sql" was changed after being applied; restore it, or pass -reject-changed=false to only warn`},
+		{name: "missing", err: fmt.Errorf("migrasql: applied migration %q is %w, set AllowMissing to ignore it", "001_a.sql", migrasql.ErrMissing), want: `applied migration "001_a.sql" is not in the source, pass -allow-missing to ignore it`},
+		{name: "out of order", err: fmt.Errorf("migrasql: pending migration %q is %w; set AllowOutOfOrder to apply it", "001_a.sql", migrasql.ErrOutOfOrder), want: `pending migration "001_a.sql" is out of order; pass -allow-out-of-order to apply it`},
+		{name: "no down", err: fmt.Errorf("migrasql: migration %q has %w, set AllowNoDown to only remove it from the history table", "001_a.sql", migrasql.ErrNoDown), want: `migration "001_a.sql" has no Down statements, pass -allow-no-down to only remove it from the history table`},
+		{name: "not a refusal", err: errors.New("migrasql: exec: set AllowMissing"), want: "exec: set AllowMissing"},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := errorMessage(tt.err); got != tt.want {
+				t.Errorf("errorMessage() = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 

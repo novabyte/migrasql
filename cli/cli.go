@@ -1,16 +1,5 @@
-// Copyright 2026 Christopher Molozian, and contributors.
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-// http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// Copyright 2026 Chris Molozian, and migrasql Authors.
+// SPDX-License-Identifier: Apache-2.0
 
 package cli
 
@@ -254,15 +243,34 @@ func Run(ctx context.Context, args []string, opts Options) int {
 // returns.
 const libraryPrefix = "migrasql: "
 
+// refusalFlags pairs each refusal of the library with the hint in its message,
+// which names a Migrator setting, and the flag which changes that setting.
+var refusalFlags = []struct {
+	err        error
+	hint, flag string
+}{
+	{migrasql.ErrChanged, "unset RejectChanged", "pass -reject-changed=false"},
+	{migrasql.ErrMissing, "set AllowMissing", "pass -allow-missing"},
+	{migrasql.ErrOutOfOrder, "set AllowOutOfOrder", "pass -allow-out-of-order"},
+	{migrasql.ErrNoDown, "set AllowNoDown", "pass -allow-no-down"},
+}
+
 // errorMessage returns the message of err without libraryPrefix, which the
 // program and command names replace, on each of its lines, as errors.Join
-// puts each joined error on a line.
+// puts each joined error on a line. The hint of a refusal names the flag to
+// pass rather than the Migrator setting.
 func errorMessage(err error) string {
 	lines := strings.Split(err.Error(), "\n")
 	for i, line := range lines {
 		lines[i] = strings.TrimPrefix(line, libraryPrefix)
 	}
-	return strings.Join(lines, "\n")
+	msg := strings.Join(lines, "\n")
+	for _, refusal := range refusalFlags {
+		if errors.Is(err, refusal.err) {
+			msg = strings.ReplaceAll(msg, refusal.hint, refusal.flag)
+		}
+	}
+	return msg
 }
 
 func newRunner(opts Options) *runner {

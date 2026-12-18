@@ -1,3 +1,6 @@
+// Copyright 2026 Chris Molozian, and migrasql Authors.
+// SPDX-License-Identifier: Apache-2.0
+
 /*
 Package parse contains parser tooling to parse SQL statements and comments to
 extract specific sequences of statements.
