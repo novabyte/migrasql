@@ -197,13 +197,13 @@ func commands() []command {
 	return []command{
 		{name: "up", summary: "Apply pending migrations", setup: (*runner).upCommand},
 		{name: "down", summary: "Roll back the last applied migration, or more with -n, -to or -all", setup: (*runner).downCommand},
-		{name: "redo", summary: "Roll back the last applied migration and apply it again, even if it was applied out of order", setup: (*runner).redoCommand},
+		{name: "redo", summary: "Roll back the last applied migration and apply it again", setup: (*runner).redoCommand},
 		{name: "reset", summary: "Roll back every applied migration, then apply every migration", setup: (*runner).resetCommand},
 		{name: "status", summary: "Show applied, pending and missing migrations", setup: (*runner).statusCommand},
 		{name: "mark", summary: "Record pending migrations as applied without running them", setup: (*runner).markCommand},
-		{name: "unmark", summary: "Remove applied migrations from the history without rolling them back", setup: (*runner).unmarkCommand},
-		{name: "new", args: "NAME", summary: "Create a new migration file in -dir", setup: (*runner).newCommand},
-		{name: "validate", summary: "Check the migrations parse and follow the rules, without a database", setup: (*runner).validateCommand},
+		{name: "unmark", summary: "Record the last applied migration as not applied without rolling it back", setup: (*runner).unmarkCommand},
+		{name: "new", args: "<name>", summary: "Create a new migration file in -dir", setup: (*runner).newCommand},
+		{name: "validate", summary: "Check that the migrations parse and follow the rules, without a database", setup: (*runner).validateCommand},
 		{name: "version", summary: "Print the version", setup: (*runner).versionCommand},
 	}
 }
@@ -243,31 +243,34 @@ func Run(ctx context.Context, args []string, opts Options) int {
 // returns.
 const libraryPrefix = "migrasql: "
 
-// refusalFlags pairs each refusal of the library with the hint in its message,
-// which names a Migrator setting, and the flag which changes that setting.
-var refusalFlags = []struct {
+// libraryHints pairs each hint in the library's errors, which names a Migrator
+// setting or a Go API, with the flags or command which do the same. A hint
+// tied to an error is replaced only in errors which wrap it.
+var libraryHints = []struct {
 	err        error
 	hint, flag string
 }{
 	{migrasql.ErrChanged, "unset RejectChanged", "pass -reject-changed=false"},
 	{migrasql.ErrMissing, "set AllowMissing", "pass -allow-missing"},
+	{migrasql.ErrMissing, "remove its record with Mark", "remove its record with unmark -allow-missing"},
 	{migrasql.ErrOutOfOrder, "set AllowOutOfOrder", "pass -allow-out-of-order"},
 	{migrasql.ErrNoDown, "set AllowNoDown", "pass -allow-no-down"},
+	{nil, "use PostgresLock or MySQLLock, or no lock and one migrator at a time", "pass -lock postgres or -lock mysql, or -lock none and run one migrator at a time"},
 }
 
 // errorMessage returns the message of err without libraryPrefix, which the
 // program and command names replace, on each of its lines, as errors.Join
-// puts each joined error on a line. The hint of a refusal names the flag to
-// pass rather than the Migrator setting.
+// puts each joined error on a line. Its hints name flags rather than Migrator
+// settings.
 func errorMessage(err error) string {
 	lines := strings.Split(err.Error(), "\n")
 	for i, line := range lines {
 		lines[i] = strings.TrimPrefix(line, libraryPrefix)
 	}
 	msg := strings.Join(lines, "\n")
-	for _, refusal := range refusalFlags {
-		if errors.Is(err, refusal.err) {
-			msg = strings.ReplaceAll(msg, refusal.hint, refusal.flag)
+	for _, h := range libraryHints {
+		if h.err == nil || errors.Is(err, h.err) {
+			msg = strings.ReplaceAll(msg, h.hint, h.flag)
 		}
 	}
 	return msg
@@ -320,7 +323,7 @@ func (r *runner) parse(args []string) (*invocation, int) {
 	global.SetOutput(r.stderr)
 	r.globalFlags(global)
 	global.Usage = func() { r.usage(global) }
-	if err := global.Parse(args); err != nil {
+	if err := r.parseFlags(global, args, func() error { return global.Parse(args) }); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil, ExitOK
 		}
@@ -350,7 +353,11 @@ func (r *runner) parse(args []string) (*invocation, int) {
 
 	fs := r.commandFlags(*cmd)
 	run := cmd.setup(r, fs)
-	positional, err := parseInterspersed(fs, rest)
+	var positional []string
+	err := r.parseFlags(fs, rest, func() (err error) {
+		positional, err = parseInterspersed(fs, rest)
+		return err
+	})
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil, ExitOK
@@ -361,8 +368,45 @@ func (r *runner) parse(args []string) (*invocation, int) {
 	return &invocation{cmd: cmd, fs: fs, args: positional, run: run}, ExitOK
 }
 
+// parseFlags calls parse, which parses args with fs. It reports a mistake
+// like the other usage errors, after the program and command names, followed
+// by the usage, which is all that -h prints.
+func (r *runner) parseFlags(fs *flag.FlagSet, args []string, parse func() error) error {
+	usage := fs.Usage
+	fs.Usage = func() {}
+	fs.SetOutput(io.Discard)
+	err := parse()
+	fs.SetOutput(r.stderr)
+	fs.Usage = usage
+	if err != nil {
+		if !errors.Is(err, flag.ErrHelp) {
+			fmt.Fprintf(r.stderr, "%s: %s\n", fs.Name(), hideArgs(err.Error(), args))
+		}
+		usage()
+	}
+	return err
+}
+
+// hideArgs hides the quoted arguments in a flag package error which quoteArg
+// does not show, such as a database URL given as the value of the wrong flag,
+// alone or after "-flag=".
+func hideArgs(msg string, args []string) string {
+	for _, arg := range args {
+		values := []string{arg}
+		if _, value, ok := strings.Cut(arg, "="); ok {
+			values = append(values, value)
+		}
+		for _, value := range values {
+			if quoted, hidden := strconv.Quote(value), quoteArg(value); hidden != quoted {
+				msg = strings.ReplaceAll(msg, quoted, hidden)
+			}
+		}
+	}
+	return msg
+}
+
 // parseInterspersed parses args with fs like fs.Parse, except that flags may
-// also follow positional arguments, as in "new NAME -dir db". An argument
+// also follow positional arguments, as in "new add_users -dir db". An argument
 // "--" ends the flags. It returns the positional arguments.
 func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
 	var flags, positional []string
@@ -402,42 +446,83 @@ func isBoolFlag(f *flag.Flag) bool {
 // name.
 func (r *runner) globalFlags(fs *flag.FlagSet) {
 	c := &r.cfg
+	// The flag package shows no default for an empty value, so the
+	// defaults which are not the flag's value are written out.
+	urlDefault := "$" + defaultURLEnv
+	if r.opts.Migrator != nil && r.opts.Migrator.DB != nil {
+		urlDefault = "the program's database"
+	}
+	dirUsage := "`directory` of migration files"
+	if r.embedded() {
+		dirUsage = "`directory` which new writes migration files to"
+	}
 	tableUsage := "history table `name`"
 	if c.table == "" {
-		tableUsage += " (default " + migrasql.DefaultTable + ")"
+		tableUsage += " (default " + strconv.Quote(migrasql.DefaultTable) + ")"
 	}
-	fs.StringVar(&c.url, "url", c.url, "database `URL`, such as postgres://user:pass@host/db, mysql://user:pass@host/db or sqlite:path.db (default $"+defaultURLEnv+")")
+	lockUsage := "migration lock `mode`: auto, postgres, mysql or none; auto locks PostgreSQL and MySQL only"
+	if c.lock == "" && r.programLock() {
+		lockUsage += " (default the program's lock)"
+	}
+	fs.StringVar(&c.url, "url", c.url, "database `URL`, such as postgres://user:pass@host/db, mysql://user:pass@host/db or sqlite:path.db (default "+urlDefault+")")
 	// Help would show a -url given before the command as the default,
 	// secrets included.
 	fs.Lookup("url").DefValue = ""
-	fs.StringVar(&c.urlEnv, "url-env", c.urlEnv, "environment variable which holds the database URL when -url is not given")
-	fs.StringVar(&c.driver, "driver", c.driver, "database/sql `driver` name, chosen from the URL scheme when empty; a postgres, mysql or sqlite URL is converted for it, others are passed to it unchanged")
-	fs.StringVar(&c.dir, "dir", c.dir, "`directory` of migration files")
+	fs.StringVar(&c.urlEnv, "url-env", c.urlEnv, "`name` of the environment variable which holds the database URL, read when -url is not given")
+	fs.StringVar(&c.driver, "driver", c.driver, "database/sql `driver` name (default chosen by the URL scheme); a URL which is not postgres, mysql or sqlite is passed to it unchanged")
+	fs.StringVar(&c.dir, "dir", c.dir, dirUsage)
 	fs.StringVar(&c.table, "table", c.table, tableUsage)
 	fs.StringVar(&c.schema, "schema", c.schema, "`schema` which holds the history table")
-	fs.StringVar(&c.lock, "lock", c.lock, "lock while migrating: auto, postgres, mysql or none (auto locks on PostgreSQL and MySQL)")
-	fs.DurationVar(&c.timeout, "timeout", c.timeout, "stop the command after this `duration`, including waiting for the lock (default no limit)")
+	fs.StringVar(&c.lock, "lock", c.lock, lockUsage)
+	fs.DurationVar(&c.timeout, "timeout", c.timeout, "time limit for the command, including the wait for the lock, such as 30s or 5m (default no limit)")
 	fs.BoolVar(&c.allowOutOfOrder, "allow-out-of-order", c.allowOutOfOrder, "apply pending migrations which sort before applied ones")
-	fs.BoolVar(&c.allowMissing, "allow-missing", c.allowMissing, "allow applied migrations which are not in the source")
-	fs.BoolVar(&c.allowNoDown, "allow-no-down", c.allowNoDown, "roll back migrations without Down statements by only removing them from the history")
-	fs.BoolVar(&c.rejectChanged, "reject-changed", c.rejectChanged, "fail instead of warning when an applied migration was edited after it was applied, which also makes status exit with an error")
-	fs.BoolVar(&c.verbose, "v", c.verbose, "also report each statement and each wait for the lock")
-	fs.StringVar(&c.logFormat, "log-format", c.logFormat, "progress `format`: text, or json for JSON lines on stderr, such as for CI")
+	fs.BoolVar(&c.allowMissing, "allow-missing", c.allowMissing, "ignore applied migrations which are not in the source")
+	fs.BoolVar(&c.allowNoDown, "allow-no-down", c.allowNoDown, "roll back migrations without Down statements by only removing them from the history table")
+	fs.BoolVar(&c.rejectChanged, "reject-changed", c.rejectChanged, "fail instead of warning when an applied migration was changed, and make status exit 1")
+	fs.BoolVar(&c.verbose, "v", c.verbose, "also show each statement and each wait for the lock")
+	fs.StringVar(&c.logFormat, "log-format", c.logFormat, "progress `format`: text, or json for JSON lines on stderr, errors included")
 }
 
 func (r *runner) commandFlags(cmd command) *flag.FlagSet {
 	fs := flag.NewFlagSet(r.name+" "+cmd.name, flag.ContinueOnError)
 	fs.SetOutput(r.stderr)
 	r.globalFlags(fs)
+	global := make(map[string]bool)
+	fs.VisitAll(func(f *flag.Flag) { global[f.Name] = true })
 	fs.Usage = func() {
 		usage := r.name + " " + cmd.name + " [flags]"
 		if cmd.args != "" {
 			usage += " " + cmd.args
 		}
-		fmt.Fprintf(fs.Output(), "Usage: %s\n\n%s.\n\nFlags:\n", usage, cmd.summary)
-		fs.PrintDefaults()
+		w := fs.Output()
+		fmt.Fprintf(w, "Usage: %s\n\n%s.\n", usage, cmd.summary)
+		// The command's own flags come first, so they don't get lost among
+		// the global ones.
+		own, rest := flag.NewFlagSet("", flag.ContinueOnError), flag.NewFlagSet("", flag.ContinueOnError)
+		own.SetOutput(w)
+		rest.SetOutput(w)
+		fs.VisitAll(func(f *flag.Flag) {
+			to := own
+			if global[f.Name] {
+				to = rest
+			}
+			to.Var(f.Value, f.Name, f.Usage)
+			to.Lookup(f.Name).DefValue = f.DefValue
+		})
+		if len(global) < countFlags(fs) {
+			fmt.Fprintf(w, "\nFlags:\n")
+			own.PrintDefaults()
+		}
+		fmt.Fprintf(w, "\nGlobal flags, which may also come before the command:\n")
+		rest.PrintDefaults()
 	}
 	return fs
+}
+
+func countFlags(fs *flag.FlagSet) int {
+	n := 0
+	fs.VisitAll(func(*flag.Flag) { n++ })
+	return n
 }
 
 func (r *runner) usage(fs *flag.FlagSet) {
@@ -451,6 +536,7 @@ func (r *runner) usage(fs *flag.FlagSet) {
 	tw.Flush()
 	fmt.Fprintf(w, "\nFlags, which may also follow the command:\n")
 	fs.PrintDefaults()
+	fmt.Fprintf(w, "\nRun \"%s help <command>\" for the flags of a command.\n", r.name)
 }
 
 // programLock reports whether the program provides the lock.
@@ -470,7 +556,7 @@ func (r *runner) urlGiven() bool {
 }
 
 func (r *runner) help(global *flag.FlagSet, args []string) int {
-	if len(args) == 0 {
+	if len(args) == 0 || args[0] == "help" {
 		global.SetOutput(r.stdout)
 		r.usage(global)
 		return ExitOK
@@ -484,7 +570,7 @@ func (r *runner) help(global *flag.FlagSet, args []string) int {
 			return ExitOK
 		}
 	}
-	fmt.Fprintf(r.stderr, "%s help: unknown command %s\n", r.name, quoteArg(args[0]))
+	fmt.Fprintf(r.stderr, "%s help: unknown command %s, run \"%s help\" for a list\n", r.name, quoteArg(args[0]), r.name)
 	return ExitUsage
 }
 
@@ -581,8 +667,8 @@ func (r *runner) migrator(ctx context.Context) (*migrasql.Migrator, func(), erro
 	}
 
 	rawURL := r.databaseURL()
-	if rawURL == "" && r.cfg.urlEnv != defaultURLEnv {
-		return nil, nil, fmt.Errorf("no database URL, $%s is empty and -url is not set", r.cfg.urlEnv)
+	if rawURL == "" {
+		return nil, nil, fmt.Errorf("no database URL, set %s or pass -url", r.cfg.urlEnv)
 	}
 	db, err := resolveDatabase(rawURL, r.cfg.driver, sql.Drivers(), r.opts.Open == nil)
 	if err != nil {
@@ -651,7 +737,7 @@ func (r *runner) printEvent(event migrasql.Event) {
 	}
 	switch event.Kind {
 	case migrasql.EventChanged:
-		fmt.Fprintf(r.stderr, "warning: %s was changed after it was applied, its Up section no longer matches the recorded checksum\n", event.Migration.ID)
+		fmt.Fprintf(r.stderr, "warning: %s was changed after being applied, its Up section no longer matches the recorded checksum\n", event.Migration.ID)
 	case migrasql.EventLockWaiting:
 		if r.cfg.verbose {
 			fmt.Fprintln(r.stderr, "waiting for the migration lock")
@@ -689,16 +775,22 @@ type selection struct {
 	dryRun bool
 }
 
-func (s *selection) register(fs *flag.FlagSet, direction migrasql.MigrationDirection, withDryRun bool) {
-	if direction == migrasql.Up {
-		fs.IntVar(&s.max, "n", 0, "apply at most `N` migrations (default all pending)")
-		fs.StringVar(&s.target, "to", "", "apply pending migrations up to and including this migration `ID`")
-	} else {
-		fs.IntVar(&s.max, "n", 1, "roll back at most `N` migrations")
-		fs.StringVar(&s.target, "to", "", "roll back the migrations applied after this migration `ID`, which stays applied")
-		fs.BoolVar(&s.all, "all", false, "roll back every applied migration")
+// register registers the flags of a command which runs migrations in
+// direction or, if mark is true, only records them.
+func (s *selection) register(fs *flag.FlagSet, direction migrasql.MigrationDirection, mark bool) {
+	apply, rollBack := "apply", "roll back"
+	if mark {
+		apply, rollBack = "mark", "unmark"
 	}
-	if withDryRun {
+	if direction == migrasql.Up {
+		fs.IntVar(&s.max, "n", 0, apply+" at most `N` migrations (default all pending)")
+		fs.StringVar(&s.target, "to", "", apply+" pending migrations up to and including this migration `ID`")
+	} else {
+		fs.IntVar(&s.max, "n", 1, rollBack+" at most `N` migrations")
+		fs.StringVar(&s.target, "to", "", rollBack+" the migrations applied after this migration `ID`, which stays applied")
+		fs.BoolVar(&s.all, "all", false, rollBack+" every applied migration")
+	}
+	if !mark {
 		fs.BoolVar(&s.dryRun, "dry-run", false, "print the SQL which would run instead of running it")
 	}
 }
@@ -727,7 +819,7 @@ func (s *selection) options(direction migrasql.MigrationDirection, given map[str
 
 func (r *runner) execCommand(fs *flag.FlagSet, direction migrasql.MigrationDirection, mark bool) func(context.Context, []string) error {
 	var sel selection
-	sel.register(fs, direction, !mark)
+	sel.register(fs, direction, mark)
 	return func(ctx context.Context, args []string) error {
 		if err := noArgs(args); err != nil {
 			return err
@@ -760,9 +852,12 @@ func (r *runner) execCommand(fs *flag.FlagSet, direction migrasql.MigrationDirec
 			return err
 		}
 		if len(done) == 0 {
-			if direction == migrasql.Up {
+			switch {
+			case direction == migrasql.Up:
 				fmt.Fprintln(r.stdout, "no pending migrations")
-			} else {
+			case mark:
+				fmt.Fprintln(r.stdout, "no applied migrations to unmark")
+			default:
 				fmt.Fprintln(r.stdout, "no applied migrations to roll back")
 			}
 		}
@@ -842,7 +937,7 @@ func (r *runner) redoCommand(*flag.FlagSet) func(context.Context, []string) erro
 			return err
 		}
 		if len(before) > 0 {
-			return fmt.Errorf("applying %s again would apply %q first, run up to apply pending migrations", id, ids(before))
+			return fmt.Errorf("applying %q again would first apply %s; run up to apply pending migrations", id, quoteIDs(before))
 		}
 
 		up := migrasql.ExecOptions{Target: id, Max: 1}
@@ -851,14 +946,14 @@ func (r *runner) redoCommand(*flag.FlagSet) func(context.Context, []string) erro
 			return err
 		}
 		if len(done) != 1 || done[0].ID != id {
-			return fmt.Errorf("rolled back %q, expected %q, another migrator may be running", ids(done), id)
+			return fmt.Errorf("rolled back %s instead of %q, another migrator may be running", quoteIDs(done), id)
 		}
 		planned, err := m.Plan(ctx, migrasql.Up, up)
 		if err != nil {
 			return err
 		}
 		if len(planned) != 1 || planned[0].ID != id {
-			return fmt.Errorf("%s was rolled back but applying it again would apply %q first, another migrator may be running; run up to apply pending migrations", id, ids(planned))
+			return fmt.Errorf("rolled back %q but did not apply it again, another migrator may be running; run up to apply pending migrations", id)
 		}
 		_, err = m.Exec(ctx, migrasql.Up, up)
 		return err
@@ -895,12 +990,17 @@ func (r *runner) resetCommand(fs *flag.FlagSet) func(context.Context, []string) 
 	}
 }
 
-func ids(migrations []*migrasql.Migration) []string {
-	out := make([]string, 0, len(migrations))
-	for _, migration := range migrations {
-		out = append(out, migration.ID)
+// quoteIDs returns the quoted IDs of migrations, separated by commas, or
+// "nothing" if there are none.
+func quoteIDs(migrations []*migrasql.Migration) string {
+	if len(migrations) == 0 {
+		return "nothing"
 	}
-	return out
+	quoted := make([]string, 0, len(migrations))
+	for _, migration := range migrations {
+		quoted = append(quoted, strconv.Quote(migration.ID))
+	}
+	return strings.Join(quoted, ", ")
 }
 
 type statusJSON struct {
@@ -935,11 +1035,14 @@ func (r *runner) statusCommand(fs *flag.FlagSet) func(context.Context, []string)
 			var changed []string
 			for _, s := range statuses {
 				if s.Changed {
-					changed = append(changed, s.ID)
+					changed = append(changed, strconv.Quote(s.ID))
 				}
 			}
-			if len(changed) > 0 {
-				return fmt.Errorf("applied migrations were changed after they were applied: %s", strings.Join(changed, ", "))
+			switch {
+			case len(changed) == 1:
+				return fmt.Errorf("applied migration %s was changed after being applied; restore it", changed[0])
+			case len(changed) > 1:
+				return fmt.Errorf("applied migrations %s were changed after being applied; restore them", strings.Join(changed, ", "))
 			}
 		}
 		return nil
@@ -998,11 +1101,11 @@ var nameSeparators = regexp.MustCompile(`[^a-z0-9]+`)
 func (r *runner) newCommand(*flag.FlagSet) func(context.Context, []string) error {
 	return func(ctx context.Context, args []string) error {
 		if len(args) != 1 {
-			return usagef("want one NAME argument")
+			return usagef("want one migration name, such as add_users")
 		}
 		name := strings.Trim(nameSeparators.ReplaceAllString(strings.ToLower(args[0]), "_"), "_")
 		if name == "" {
-			return usagef("name %q has no letters or digits", args[0])
+			return usagef("migration name %q has no letters or digits", args[0])
 		}
 		file := r.now().UTC().Format("20060102150405") + "_" + name + ".sql"
 		// Check the ID by the library's rules, so that a name which is too

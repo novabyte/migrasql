@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/novabyte/migrasql"
@@ -109,9 +110,9 @@ func resolveDatabase(rawURL, driver string, registered []string, checkRegistered
 		case driver != "":
 			return database{engine: engineOfDriver(driver), driver: driver, dsn: rawURL}, nil
 		case scheme != "" && strings.HasPrefix(rawURL, scheme+"://"):
-			return database{}, fmt.Errorf("cannot tell the database from the URL scheme %q, use a postgres://, mysql:// or sqlite: URL or pass -driver", scheme)
+			return database{}, fmt.Errorf("unknown URL scheme %q, use a postgres://, mysql:// or sqlite: URL, or pass -driver", scheme)
 		default:
-			return database{}, errors.New("cannot tell the database from the URL, use a postgres://, mysql:// or sqlite: URL or pass -driver")
+			return database{}, errors.New("cannot tell the database from the URL, use a postgres://, mysql:// or sqlite: URL, or pass -driver")
 		}
 	}
 
@@ -125,7 +126,7 @@ func resolveDatabase(rawURL, driver string, registered []string, checkRegistered
 		}
 		if driver == "" {
 			if checkRegistered {
-				return database{}, fmt.Errorf("no %s driver is registered, the program must import one of the database/sql drivers %q", e, candidates)
+				return database{}, fmt.Errorf("no %s driver is registered, the program must import a database/sql driver named %s; see package %s/cli", e, orList(candidates), libraryPath)
 			}
 			driver = candidates[0]
 		}
@@ -153,6 +154,18 @@ func resolveDatabase(rawURL, driver string, registered []string, checkRegistered
 		dsn = converted
 	}
 	return database{engine: e, driver: driver, dsn: dsn}, nil
+}
+
+// orList quotes names and joins them with commas and a final "or".
+func orList(names []string) string {
+	quoted := make([]string, 0, len(names))
+	for _, name := range names {
+		quoted = append(quoted, strconv.Quote(name))
+	}
+	if n := len(quoted); n > 1 {
+		return strings.Join(quoted[:n-1], ", ") + " or " + quoted[n-1]
+	}
+	return strings.Join(quoted, "")
 }
 
 // urlScheme returns the scheme which starts rawURL, or "" if it does not
@@ -199,7 +212,7 @@ func mysqlDSN(rawURL string) (string, error) {
 	if err != nil {
 		// The parser's message can quote part of the URL, such as a port
 		// which is really the credentials cut off at an unescaped '/'.
-		return "", errors.New("invalid MySQL URL, check its host, port and percent-escapes, and percent-encode special characters such as / ? # % in the credentials")
+		return "", errors.New("invalid MySQL URL, check its host, port and percent-escapes, and percent-encode / ? # % in the user name and password")
 	}
 	var b strings.Builder
 	if u.User != nil {

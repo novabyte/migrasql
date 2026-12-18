@@ -48,8 +48,10 @@ func TestResolveDatabase(t *testing.T) {
 		{name: "unregistered driver allowed", url: "postgres://localhost/app", anyDriver: true, want: database{enginePostgres, "pgx", "postgres://localhost/app"}},
 		{name: "explicit driver with a data source name", url: "host=localhost:5432 dbname=app", driver: "pgx", want: database{enginePostgres, "pgx", "host=localhost:5432 dbname=app"}},
 		{name: "explicit driver with a mysql url", url: "mysql://root@db/app", driver: "custom", want: database{engineMySQL, "custom", "root@tcp(db)/app"}},
-		{name: "unknown scheme", url: "oracle://db/app", wantErr: `URL scheme "oracle"`},
-		{name: "driver not registered", url: "postgres://localhost/app", registered: []string{"mysql"}, wantErr: "no postgres driver is registered"},
+		{name: "unknown scheme", url: "oracle://db/app", wantErr: `unknown URL scheme "oracle", use a postgres://, mysql:// or sqlite: URL, or pass -driver`},
+		{name: "driver not registered", url: "postgres://localhost/app", registered: []string{"mysql"}, wantErr: `no postgres driver is registered, the program must import a database/sql driver named "pgx", "pgx/v5" or "postgres"; see package github.com/novabyte/migrasql/cli`},
+		{name: "mysql driver not registered", url: "mysql://localhost/app", registered: []string{"pgx"}, wantErr: `no mysql driver is registered, the program must import a database/sql driver named "mysql";`},
+		{name: "url without a scheme", url: "localhost:5432/app", wantErr: "cannot tell the database from the URL, use a postgres://, mysql:// or sqlite: URL, or pass -driver"},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
@@ -69,7 +71,7 @@ func TestResolveDatabase(t *testing.T) {
 // gets a fixed message, without any part of the URL, which can hold secrets.
 func TestResolveDatabaseURLErrors(t *testing.T) {
 	const (
-		invalidMySQL  = "invalid MySQL URL, check its host, port and percent-escapes, and percent-encode special characters such as / ? # % in the credentials"
+		invalidMySQL  = "invalid MySQL URL, check its host, port and percent-escapes, and percent-encode / ? # % in the user name and password"
 		invalidSQLite = "invalid SQLite URL, check the percent-escapes in its path, a literal % is written %25"
 		mysqlForm     = "invalid MySQL URL, write it as mysql://user@host:port/database"
 		postgresForm  = "invalid PostgreSQL URL, write it as postgres://user@host:port/database"

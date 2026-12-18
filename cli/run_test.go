@@ -46,6 +46,7 @@ func TestRun(t *testing.T) {
 	dir := t.TempDir()
 	dsn := "root:" + secret + "@tcp(db/app"
 	app := &migrasql.Migrator{DB: unreachableDB(t), Source: &migrasql.FSMigrationSource{FileSystem: embeddedFiles}, Table: "app_migrations"}
+	locked := &migrasql.Migrator{DB: app.DB, Source: app.Source, Lock: migrasql.PostgresLock}
 	opened := Options{Open: func(_ context.Context, driver, dsn string) (*sql.DB, error) {
 		return nil, fmt.Errorf("opened %s %s", driver, dsn)
 	}}
@@ -63,24 +64,29 @@ func TestRun(t *testing.T) {
 		{name: "reset -yes", args: []string{"reset", "-yes"}, wantCode: ExitError, want: "no database URL"},
 		{name: "flag after the name", opts: fixedTime, args: []string{"new", "add_users", "-dir", dir}, want: "created " + filepath.Join(dir, "20260312113045_add_users.sql")},
 		{name: "name after --", opts: fixedTime, args: []string{"new", "-dir", dir, "--", "-add_tags"}, want: "created " + filepath.Join(dir, "20260312113045_add_tags.sql")},
-		{name: "flag between names", args: []string{"new", "a", "-v", "b"}, wantCode: ExitUsage, want: "want one NAME argument"},
+		{name: "flag between names", args: []string{"new", "a", "-v", "b"}, wantCode: ExitUsage, want: "want one migration name, such as add_users"},
 		{name: "name too long for an ID", opts: fixedTime, args: []string{"new", "-dir", dir, strings.Repeat("a", 180)}, wantCode: ExitUsage, want: "is 199 characters, the limit is 191"},
 		{name: "unknown flag after the name", args: []string{"new", "a", "-x"}, wantCode: ExitUsage, want: "flag provided but not defined: -x"},
 		{name: "library error", opts: Options{Migrator: app, Name: "app migrate"}, args: []string{"status"}, wantCode: ExitError, want: "app migrate status: test database has no connections"},
 		{name: "library error in json", opts: Options{Migrator: app}, args: []string{"-log-format", "json", "status"}, wantCode: ExitError, want: `"error":"test database has no connections"`},
 		{name: "embedded help lists every flag", opts: Options{Migrator: app}, args: []string{"help", "up"}, want: "  -url URL"},
 		{name: "embedded help shows template defaults", opts: Options{Migrator: app}, args: []string{"help", "up"}, want: `(default "app_migrations")`},
+		{name: "embedded help shows the program's database", opts: Options{Migrator: app}, args: []string{"help", "up"}, want: "(default the program's database)"},
+		{name: "embedded help shows the program's lock", opts: Options{Migrator: locked}, args: []string{"help", "up"}, want: "(default the program's lock)"},
+		{name: "embedded help for -dir", opts: Options{Migrator: app}, args: []string{"help", "new"}, want: "directory which new writes migration files to"},
 		{name: "embedded -dir", opts: Options{Migrator: app}, args: []string{"-dir", "x", "up", "-dry-run"}, wantCode: ExitUsage, want: "-dir is only used by new, the migrations are built into the program"},
 		{name: "embedded -dir for validate", opts: Options{Migrator: app}, args: []string{"validate", "-dir", "x"}, wantCode: ExitUsage, want: "-dir is only used by new, the migrations are built into the program"},
 		{name: "embedded validate", opts: Options{Migrator: app}, args: []string{"validate"}, want: "2 migrations are valid\n"},
 		{name: "-driver with a sqlite url", opts: opened, args: []string{"-driver", "sqlite", "-url", "sqlite:" + filepath.Join(dir, "x.db"), "status"}, wantCode: ExitError, want: "open the database: opened sqlite " + filepath.Join(dir, "x.db")},
-		{name: "mysql url with a bad port", args: []string{"-driver", "mysql", "-url", "mysql://root:" + secret + "@db:port/app", "up"}, wantCode: ExitError, want: "migrasql up: invalid MySQL URL, check its host, port and percent-escapes, and percent-encode special characters such as / ? # % in the credentials\n"},
+		{name: "mysql url with a bad port", args: []string{"-driver", "mysql", "-url", "mysql://root:" + secret + "@db:port/app", "up"}, wantCode: ExitError, want: "migrasql up: invalid MySQL URL, check its host, port and percent-escapes, and percent-encode / ? # % in the user name and password\n"},
 		{name: "unparseable data source name", args: []string{"-driver", "mysql", "-url", dsn, "up"}, wantCode: ExitError, want: "open the database: sql: unknown driver"},
 		{name: "unparseable data source name in json", args: []string{"-log-format", "json", "-driver", "mysql", "-url", dsn, "status"}, wantCode: ExitError, want: "open the database: sql: unknown driver"},
 		{name: "data source name without a driver", args: []string{"-url", "host=db " + secret, "status"}, wantCode: ExitError, want: "cannot tell the database from the URL,"},
 		{name: "help after -url", args: []string{"-url", "postgres://root:" + secret + "@db/app", "up", "-h"}, want: "Usage: migrasql up"},
 		{name: "url as the command", args: []string{"postgres://root:" + secret + "@db/app", "up"}, wantCode: ExitUsage, want: "migrasql: unknown command (not shown, as it may hold secrets)"},
 		{name: "url as help's command", args: []string{"help", "mysql://root:" + secret + "@db/app"}, wantCode: ExitUsage, want: "migrasql help: unknown command (not shown, as it may hold secrets)"},
+		{name: "url as a flag value", args: []string{"-timeout", "postgres://root:" + secret + "@db/app", "up"}, wantCode: ExitUsage, want: "migrasql: invalid value (not shown, as it may hold secrets) for flag -timeout"},
+		{name: "url after a boolean flag", args: []string{"status", "-json=postgres://root:" + secret + "@db/app"}, wantCode: ExitUsage, want: "migrasql status: invalid boolean value (not shown, as it may hold secrets) for -json"},
 		{name: "path as an argument", args: []string{"up", "migrations/extra"}, wantCode: ExitUsage, want: `migrasql up: unexpected argument "migrations/extra"`},
 		{name: "url as an argument", args: []string{"up", "postgres://root:" + secret + "@db/app"}, wantCode: ExitUsage, want: "migrasql up: unexpected argument (not shown, as it may hold secrets)"},
 	}
@@ -105,9 +111,11 @@ func TestErrorMessage(t *testing.T) {
 	}{
 		{name: "joined", err: errors.Join(errors.New("migrasql: up 001_a.sql: failed"), errors.New("migrasql: unlock: failed")), want: "up 001_a.sql: failed\nunlock: failed"},
 		{name: "changed", err: fmt.Errorf("migrasql: applied migration %q was %w; restore it, or unset RejectChanged to only warn", "001_a.sql", migrasql.ErrChanged), want: `applied migration "001_a.sql" was changed after being applied; restore it, or pass -reject-changed=false to only warn`},
-		{name: "missing", err: fmt.Errorf("migrasql: applied migration %q is %w, set AllowMissing to ignore it", "001_a.sql", migrasql.ErrMissing), want: `applied migration "001_a.sql" is not in the source, pass -allow-missing to ignore it`},
+		{name: "missing", err: fmt.Errorf("migrasql: applied migration %q is %w; set AllowMissing to ignore it", "001_a.sql", migrasql.ErrMissing), want: `applied migration "001_a.sql" is not in the source; pass -allow-missing to ignore it`},
+		{name: "missing rollback", err: fmt.Errorf("migrasql: applied migration %q is %w, so it can't be rolled back; restore its file, or remove its record with Mark", "001_a.sql", migrasql.ErrMissing), want: `applied migration "001_a.sql" is not in the source, so it can't be rolled back; restore its file, or remove its record with unmark -allow-missing`},
 		{name: "out of order", err: fmt.Errorf("migrasql: pending migration %q is %w; set AllowOutOfOrder to apply it", "001_a.sql", migrasql.ErrOutOfOrder), want: `pending migration "001_a.sql" is out of order; pass -allow-out-of-order to apply it`},
-		{name: "no down", err: fmt.Errorf("migrasql: migration %q has %w, set AllowNoDown to only remove it from the history table", "001_a.sql", migrasql.ErrNoDown), want: `migration "001_a.sql" has no Down statements, pass -allow-no-down to only remove it from the history table`},
+		{name: "no down", err: fmt.Errorf("migrasql: migration %q has %w; set AllowNoDown to only remove it from the history table", "001_a.sql", migrasql.ErrNoDown), want: `migration "001_a.sql" has no Down statements; pass -allow-no-down to only remove it from the history table`},
+		{name: "lock", err: errors.New(`migrasql: lock: cannot choose a lock for this database, version() is "CockroachDB"; use PostgresLock or MySQLLock, or no lock and one migrator at a time`), want: `lock: cannot choose a lock for this database, version() is "CockroachDB"; pass -lock postgres or -lock mysql, or -lock none and run one migrator at a time`},
 		{name: "not a refusal", err: errors.New("migrasql: exec: set AllowMissing"), want: "exec: set AllowMissing"},
 	}
 	for _, tt := range cases {

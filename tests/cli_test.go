@@ -138,6 +138,10 @@ func TestIntegrationCLI(t *testing.T) {
 		if got.code != cli.ExitOK || strings.Count(got.stdout, "marking not applied") != 2 {
 			t.Fatalf("unmark -all = %d\n%s\n%s", got.code, got.stdout, got.stderr)
 		}
+		got = runCLI(t, databaseURL, "-dir", e.dir, "unmark")
+		if got.code != cli.ExitOK || got.stdout != "no applied migrations to unmark\n" {
+			t.Fatalf("unmark with nothing applied = %d\n%s\n%s", got.code, got.stdout, got.stderr)
+		}
 	})
 }
 
@@ -164,7 +168,7 @@ func TestIntegrationCLIRedoOutOfOrder(t *testing.T) {
 		write("002_b.sql", "redo_b")
 
 		got := runCLI(t, databaseURL, "-dir", dir, "redo")
-		if got.code != cli.ExitError || got.stdout != "" || !strings.Contains(got.stderr, `applying 003_c.sql again would apply ["002_b.sql"] first`) {
+		if got.code != cli.ExitError || got.stdout != "" || !strings.Contains(got.stderr, `applying "003_c.sql" again would first apply "002_b.sql"; run up to apply pending migrations`) {
 			t.Errorf("redo with a pending migration before the last = %d\n%s\n%s", got.code, got.stdout, got.stderr)
 		}
 		if states := statusJSON(t, databaseURL, dir); states["003_c.sql"] != "applied" || states["002_b.sql"] != "pending" {
@@ -212,7 +216,7 @@ func TestIntegrationCLIRejectChanged(t *testing.T) {
 			t.Errorf("status = %d\n%s\n%s", got.code, got.stdout, got.stderr)
 		}
 		got = runCLI(t, databaseURL, "-dir", dir, "status", "-reject-changed")
-		if got.code != cli.ExitError || !strings.Contains(got.stdout, "applied (changed)") || !strings.Contains(got.stderr, "001_a.sql") {
+		if got.code != cli.ExitError || !strings.Contains(got.stdout, "applied (changed)") || !strings.Contains(got.stderr, `status: applied migration "001_a.sql" was changed after being applied; restore it`) {
 			t.Errorf("status -reject-changed = %d\n%s\n%s", got.code, got.stdout, got.stderr)
 		}
 		got = runCLI(t, databaseURL, "-reject-changed", "-dir", dir, "up")
