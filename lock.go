@@ -12,11 +12,15 @@ import (
 	"strings"
 )
 
-// LockFunc waits until it holds a lock for a history table, which stops other
-// Migrators using the same table from running at the same time, and returns a
-// function which releases it. The lock must belong to the session of conn, so
-// that it is released if the connection is closed. The schema is empty when
-// Migrator.Schema is empty.
+// LockFunc waits until it holds the lock for a history table, then returns a
+// function which releases it. The lock keeps other Migrators which use the
+// same table from running at the same time. It must belong to the session of
+// conn, so that closing the connection releases it. schema is empty when
+// Migrator.Schema is empty. unlock must not be nil when err is nil.
+//
+// The Migrator calls unlock when the call ends, with a context which is not
+// canceled with the call's but times out after 30 seconds. If locking or
+// unlocking fails, the Migrator closes the connection.
 type LockFunc func(ctx context.Context, conn *sql.Conn, schema, table string) (unlock func(context.Context) error, err error)
 
 var (
@@ -25,16 +29,17 @@ var (
 	_ LockFunc = AutoLock
 )
 
-// PostgresLock is a LockFunc for PostgreSQL and compatible databases. It takes
-// a session-level advisory lock keyed by the schema and table, which covers
-// one database. With no schema it uses current_schema(), the schema where the
-// history table is created, so Migrators which leave Schema empty and ones
-// which name that schema wait for each other.
+// PostgresLock is a LockFunc for PostgreSQL and compatible databases. It
+// takes a session-level advisory lock, keyed by the schema and table, which
+// covers one database. With no schema it uses current_schema(), where the
+// history table is created, so a Migrator which leaves Schema empty and one
+// which names that schema wait for each other. It waits for the lock as long
+// as ctx allows.
 //
-// A session-level lock needs one server session for the whole call, so do
-// not connect through a pooler in transaction mode, such as PgBouncer with
+// The lock needs one server session for the whole call, so don't connect
+// through a pooler in transaction mode, such as PgBouncer with
 // pool_mode=transaction. CockroachDB accepts the advisory lock functions but
-// does not lock, so PostgresLock gives no protection there.
+// doesn't lock, so PostgresLock gives no protection there.
 func PostgresLock(ctx context.Context, conn *sql.Conn, schema, table string) (func(context.Context) error, error) {
 	if schema == "" {
 		// NULL when no schema in the search_path exists.
@@ -65,9 +70,10 @@ func PostgresLock(ctx context.Context, conn *sql.Conn, schema, table string) (fu
 // is also the largest lock_wait_timeout. The context still ends the wait.
 const mysqlLockTimeout = 365 * 24 * 60 * 60
 
-// MySQLLock is a LockFunc for MySQL and MariaDB. It locks with GET_LOCK, using
-// a name made from the database and table because lock names cover the whole
-// server. With no schema it uses the current database.
+// MySQLLock is a LockFunc for MySQL and MariaDB. It locks with GET_LOCK,
+// using a name made from the database and table, because lock names are
+// shared by the whole server. With no schema it uses the current database.
+// It waits for the lock as long as ctx allows.
 func MySQLLock(ctx context.Context, conn *sql.Conn, schema, table string) (func(context.Context) error, error) {
 	if schema == "" {
 		var database sql.NullString
@@ -97,12 +103,12 @@ func MySQLLock(ctx context.Context, conn *sql.Conn, schema, table string) (func(
 }
 
 // AutoLock is a LockFunc which asks the database what it is, then locks like
-// PostgresLock on PostgreSQL and compatible databases, like MySQLLock on MySQL
-// and MariaDB, and not at all on SQLite, which has no lock that lasts longer
-// than a transaction. It suits a program which takes its database from its
-// configuration, so it can't know which one it has. Any other database is an
-// error, so choose a lock yourself for it. Asking costs one more query for
-// each Migrator call.
+// PostgresLock when version() reports PostgreSQL, like MySQLLock on MySQL and
+// MariaDB, and not at all on SQLite, which has no lock that outlasts a
+// transaction. It suits a program which takes its database from its
+// configuration, and so can't know which one it has. Any other database,
+// including CockroachDB, is an error, so choose a lock yourself for it.
+// Asking costs one more query on each call, or two on SQLite.
 func AutoLock(ctx context.Context, conn *sql.Conn, schema, table string) (func(context.Context) error, error) {
 	lock, err := detectLock(ctx, conn)
 	if err != nil {
@@ -121,7 +127,7 @@ func detectLock(ctx context.Context, conn *sql.Conn) (LockFunc, error) {
 		if lock := lockForVersion(version); lock != nil {
 			return lock, nil
 		}
-		return nil, fmt.Errorf("cannot choose a lock for this database, version() is %q; set the lock yourself, or use none and run one migrator at a time", version)
+		return nil, fmt.Errorf("cannot choose a lock for this database, version() is %q; use PostgresLock or MySQLLock, or no lock and one migrator at a time", version)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
@@ -130,7 +136,7 @@ func detectLock(ctx context.Context, conn *sql.Conn) (LockFunc, error) {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		return nil, fmt.Errorf("cannot tell which database this is to choose a lock; set the lock yourself: %w", errors.Join(err, sqliteErr))
+		return nil, fmt.Errorf("cannot tell which database this is to choose a lock; use PostgresLock or MySQLLock, or no lock and one migrator at a time: %w", errors.Join(err, sqliteErr))
 	}
 	return noLock, nil
 }

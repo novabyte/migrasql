@@ -18,17 +18,18 @@ import (
 	"github.com/novabyte/migrasql/internal/parse"
 )
 
-// MigrationDirection indicates the direction of a migration.
+// MigrationDirection is the direction in which a migration runs.
 type MigrationDirection int
 
 const (
-	// Up means apply the migration to move the schema forwards.
+	// Up applies a migration.
 	Up MigrationDirection = iota
-	// Down means roll back the migration to move the schema backwards.
+	// Down rolls a migration back.
 	Down
 )
 
-// String returns the MigrationDirection as readable text.
+// String returns "up" or "down", or "MigrationDirection(n)" for any other
+// value.
 func (d MigrationDirection) String() string {
 	switch d {
 	case Up:
@@ -40,17 +41,24 @@ func (d MigrationDirection) String() string {
 	}
 }
 
-// Migration represents a database migration.
+// Migration is one schema migration: the statements which apply it, and the
+// statements which roll it back.
 type Migration struct {
-	// ID is the migration identifier, such as a timestamp or filename.
+	// ID identifies the migration, and migrations run in ascending order of
+	// ID. For a migration read from a file, it is the filename.
+	// MigrationSource lists the rules an ID must follow.
 	ID string
-	// UpStatements are SQL statements to apply the migration.
+	// UpStatements are the SQL statements which apply the migration. Each
+	// is sent to the database in one call. For a migration read from a
+	// file, comments other than hints are removed, and the whitespace
+	// between tokens is collapsed.
 	UpStatements []string
-	// DownStatements are SQL statements to roll back the migration.
+	// DownStatements are the SQL statements which roll the migration back,
+	// in the same form as UpStatements.
 	DownStatements []string
-	// NoTransactionDown, if true, runs DownStatements outside a DB transaction.
+	// NoTransactionDown, if true, runs DownStatements outside a transaction.
 	NoTransactionDown bool
-	// NoTransactionUp, if true, runs UpStatements outside a DB transaction.
+	// NoTransactionUp, if true, runs UpStatements outside a transaction.
 	NoTransactionUp bool
 
 	// upLines and downLines hold the source line of each statement when the
@@ -64,16 +72,16 @@ type Migration struct {
 }
 
 // Checksum returns the SHA-256 digest of the migration's Up section, as 64
-// lowercase hex digits. It is stored in the history table when the migration
-// is applied, so a later change to the Up section can be reported.
+// lowercase hex digits. Exec and Mark record it in the history table, so
+// that a later edit to the Up section can be reported.
 //
-// For a migration read from a file, the digest covers the text of the Up
-// section, from after its directive to the next directive or the end of the
-// file. Line endings count as LF, and the spaces and tabs at the end of each
-// line, and the blank lines around the section, are left out, so a checkout
-// with other line endings, an editor which strips trailing spaces, or adding
-// a Down section doesn't change it. Any other edit does, including to
-// comments and indentation. For a migration built in Go, the digest covers
+// For a migration read from a file, it hashes the text of the Up section,
+// from after the Up directive to the Down directive or the end of the file.
+// Line endings count as LF, and spaces and tabs at line ends and blank lines
+// around the section are left out, so a checkout with other line endings, an
+// editor which strips trailing spaces, or a Down section added after the Up
+// section doesn't change the checksum. Any other edit does, including to
+// comments and indentation. For a migration built in Go, it hashes
 // UpStatements, each followed by a NUL byte.
 func (m *Migration) Checksum() string {
 	h := sha256.New()
@@ -119,10 +127,10 @@ func isChecksum(checksum string) bool {
 	return true
 }
 
-// StatementLine returns the line in the migration's file of the statement at
-// index, counting from zero, in UpStatements or DownStatements as direction
-// chooses. It returns zero when the line is not known, such as for a migration
-// which was not read from a file.
+// StatementLine returns the line of the migration's file on which a
+// statement starts: UpStatements[index] for Up, or DownStatements[index] for
+// Down. It returns zero when the line is not known, as for a migration built
+// in Go.
 func (m *Migration) StatementLine(direction MigrationDirection, index int) int {
 	lines := m.upLines
 	if direction == Down {
@@ -135,35 +143,37 @@ func (m *Migration) StatementLine(direction MigrationDirection, index int) int {
 }
 
 // MigrationSource provides migrations.
+//
+// A migration ID may use only ASCII letters, digits, '.', '_' and '-', may be
+// at most 191 characters, and must be unique ignoring case, so that it can be
+// stored in the history table on every database. IDs are compared as plain
+// text, so start each with a timestamp or a zero-padded number, such as
+// "20260312120000_" or "0002_". IDs whose text order contradicts their
+// leading numbers, such as "10_a.sql" sorting before "2_b.sql", are an
+// error. The Migrator sorts the migrations of every source and checks these
+// rules.
 type MigrationSource interface {
-	// Load returns all available migrations in ascending order by ID,
-	// compared as plain text. An ID may only use ASCII letters, digits,
-	// '.', '_' and '-', can be at most 191 characters, and must be unique
-	// ignoring case, so it can be stored in the history table on every
-	// database. A timestamp or zero-padded number prefix such as
-	// "20260312120000_" or "0002_" is recommended to make the order clear.
-	// Numbered IDs whose text order contradicts their numbers, such as
-	// "10_a.sql" before "2_b.sql", are an error. A source which does slow
-	// work, such as reading from a network, should stop with an error when
-	// ctx ends.
+	// Load returns the source's migrations, sorted by ID. A source which
+	// does slow work, such as reading from a network, should stop with an
+	// error when ctx ends.
 	Load(ctx context.Context) ([]*Migration, error)
 }
 
 var _ MigrationSource = (*FSMigrationSource)(nil)
 
 // FSMigrationSource reads migrations from the ".sql" files in a directory of
-// a filesystem, such as an embed.FS or the result of os.DirFS. Each file is
-// one migration and its filename is the migration ID. Subdirectories and
-// files without the ".sql" suffix are ignored.
+// an fs.FS, such as an embed.FS or the result of os.DirFS. Each file is one
+// migration, and its filename is the migration's ID. Subdirectories and
+// other files are ignored.
 type FSMigrationSource struct {
-	// FileSystem is the filesystem containing migration files.
+	// FileSystem holds the migration files.
 	FileSystem fs.FS
-	// RootDir is the directory inside FileSystem where migrations live. An
-	// empty RootDir means the root of FileSystem.
+	// RootDir is the directory in FileSystem which holds the migration
+	// files. Empty means the root of FileSystem.
 	RootDir string
 }
 
-// Load reads and parses the SQL files in RootDir and returns them as
+// Load reads and parses the ".sql" files in RootDir, and returns their
 // migrations sorted by ID. It stops with an error if ctx ends.
 func (m *FSMigrationSource) Load(ctx context.Context) ([]*Migration, error) {
 	if m.FileSystem == nil {
@@ -205,15 +215,14 @@ func (m *FSMigrationSource) Load(ctx context.Context) ([]*Migration, error) {
 var _ MigrationSource = (*DirMigrationSource)(nil)
 
 // DirMigrationSource reads migrations from the ".sql" files in a directory on
-// the local filesystem. It follows the same rules as FSMigrationSource. Files
-// are read through an os.Root, so a symbolic link which leads outside Dir is
-// an error instead of being read.
+// disk, with the same rules as FSMigrationSource. It reads through an
+// os.Root, so a symbolic link which leads outside Dir is an error.
 type DirMigrationSource struct {
-	// Dir is the path of the directory where migrations live.
+	// Dir is the path of the directory which holds the migration files.
 	Dir string
 }
 
-// Load reads and parses the SQL files in Dir and returns them as
+// Load reads and parses the ".sql" files in Dir, and returns their
 // migrations sorted by ID. It stops with an error if ctx ends.
 func (m *DirMigrationSource) Load(ctx context.Context) ([]*Migration, error) {
 	if m.Dir == "" {
@@ -304,13 +313,14 @@ func parseMigration(id, input string) (*Migration, error) {
 
 var _ MigrationSource = (*MemoryMigrationSource)(nil)
 
-// MemoryMigrationSource holds migrations in memory.
+// MemoryMigrationSource provides migrations built in Go.
 type MemoryMigrationSource struct {
-	// Migrations is the set of migrations provided by this source.
+	// Migrations are the migrations which the source provides, in any
+	// order.
 	Migrations []*Migration
 }
 
-// Load returns a copy of the stored migrations sorted by ID. The order of
+// Load returns the migrations sorted by ID, in a new slice, so the order of
 // Migrations is left unchanged.
 func (m *MemoryMigrationSource) Load(context.Context) ([]*Migration, error) {
 	migrations := slices.Clone(m.Migrations)
@@ -354,7 +364,7 @@ func sortMigrations(migrations []*Migration) error {
 			if other == migration.ID {
 				return fmt.Errorf("migrasql: duplicate migration ID %q", migration.ID)
 			}
-			return fmt.Errorf("migrasql: migration IDs %q and %q differ only in case", other, migration.ID)
+			return fmt.Errorf("migrasql: migration IDs %q and %q differ only in case, IDs must be unique ignoring case", other, migration.ID)
 		}
 		seen[folded] = migration.ID
 		digits := leadingDigits(migration.ID)

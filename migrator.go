@@ -28,95 +28,94 @@ const maxNameLength = 63
 // limit in case the database stops responding.
 const unlockTimeout = 30 * time.Second
 
-// Errors which Plan, Exec and Mark wrap when they refuse to choose migrations,
-// so a caller can tell the reasons apart with errors.Is. The errors returned
-// also name the migrations, and the Migrator field which allows them where
-// there is one.
+// Errors which Plan, Exec and Mark wrap when they refuse to run, so that a
+// caller can tell the reasons apart with errors.Is. The error messages also
+// name the migrations, and the Migrator field which allows them, if there is
+// one.
 var (
-	// ErrChanged means an applied migration's Up section no longer matches
-	// the checksum recorded when it was applied, and RejectChanged is set.
+	// ErrChanged means that RejectChanged is set, and an applied
+	// migration's Up section no longer matches the checksum recorded when
+	// it was applied. Mark never returns it.
 	ErrChanged = errors.New("changed after being applied")
 	// ErrMissing means an applied migration is not in the source, and
-	// either AllowMissing is not set or Down would have to roll it back.
+	// either AllowMissing is not set, or Exec would have to roll it back.
 	ErrMissing = errors.New("not in the source")
 	// ErrOutOfOrder means a pending migration sorts before an applied one,
 	// and AllowOutOfOrder is not set.
 	ErrOutOfOrder = errors.New("out of order")
 	// ErrNoDown means Down would roll back a migration which has no Down
-	// statements, and AllowNoDown is not set.
+	// statements, and AllowNoDown is not set. Mark never returns it.
 	ErrNoDown = errors.New("no Down statements")
 )
 
-// Migrator runs migrations from a source against a database and records the
-// migrations which are applied in a history table.
+// Migrator applies migrations from a source to a database, and records them
+// in a history table.
 //
-// The history table is managed with SQL which PostgreSQL, MySQL, MariaDB and
-// SQLite all accept, so a Migrator works with any database/sql driver for
-// them. All work for one call happens on a single connection from DB. If the
-// call runs a notransaction migration, that connection is closed at the end
-// instead of being returned to the pool, unless ReuseConnection is set. Exec
-// and Mark create the history table if it does not exist; Status and Plan
-// only read it.
+// The history table SQL works on PostgreSQL, MySQL, MariaDB and SQLite, so a
+// Migrator works with any database/sql driver for them. Each call does all
+// its work on one connection from DB. If the call ran a notransaction
+// section, it closes that connection at the end instead of returning it to
+// the pool, unless ReuseConnection is set. Exec and Mark create the history
+// table if it doesn't exist; Status and Plan only read it.
 type Migrator struct {
 	// DB is the database to migrate.
 	DB *sql.DB
 	// Source provides the migrations.
 	Source MigrationSource
 	// Lock, if set, is held for the whole of each Status, Plan, Exec and
-	// Mark call, so Migrators with the same Schema and Table wait for each
-	// other.
-	// Use PostgresLock or MySQLLock, AutoLock to have the database asked
-	// which of them applies, or a LockFunc of your own. If Lock is nil
-	// nothing is locked, so do not run two Migrators against the same
-	// database at the same time. SQLite has no lock which lasts longer than
-	// a transaction, so leave Lock nil for SQLite.
+	// Mark call, so that Migrators with the same Schema and Table wait for
+	// each other. Use PostgresLock or MySQLLock, AutoLock to let the
+	// database decide, or a LockFunc of your own. If Lock is nil, nothing
+	// is locked, so don't run two Migrators on the same database at the
+	// same time. Leave it nil for SQLite, which has no lock that outlasts a
+	// transaction.
 	Lock LockFunc
-	// Table is the name of the history table. Empty means DefaultTable. It
-	// is written into SQL without quotes, so it must be lowercase letters,
+	// Table is the name of the history table, DefaultTable if empty. It is
+	// written into SQL without quotes, so it must be lowercase letters,
 	// digits and underscores, start with a letter or underscore, be at most
 	// 63 characters, and not be a reserved word.
 	Table string
-	// Schema, if set, is the schema which holds the history table: a schema
-	// in PostgreSQL, a database in MySQL or an attached database in SQLite.
-	// It must already exist, and has the same rules as Table.
+	// Schema, if set, holds the history table: a schema in PostgreSQL, a
+	// database in MySQL, or an attached database in SQLite. It must already
+	// exist, and follows the same rules as Table.
 	Schema string
 	// AllowOutOfOrder, if true, lets Up apply a pending migration whose ID
-	// sorts before an applied migration from the source, for example after
-	// two branches which both add migrations are merged. Otherwise Up
-	// returns an error.
+	// sorts before an applied migration from the source, as after merging
+	// two branches which both add migrations. Otherwise Up returns an error
+	// wrapping ErrOutOfOrder.
 	AllowOutOfOrder bool
 	// AllowMissing, if true, lets Up and Down run when the history table
-	// has applied migrations which the source does not have. Otherwise they
-	// return an error. Down still fails if it needs to roll one back.
+	// has applied migrations which the source doesn't have. Otherwise they
+	// return an error wrapping ErrMissing. Exec with Down still fails if it
+	// has to roll one back, while Mark with Down removes its record.
 	AllowMissing bool
 	// AllowNoDown, if true, lets Down roll back a migration which has no
-	// Down statements by only removing it from the history table. Otherwise
-	// Plan and Exec return an error for it, so a rollback cannot silently do
-	// nothing.
+	// Down statements by only removing it from the history table.
+	// Otherwise Plan and Exec return an error wrapping ErrNoDown, so that a
+	// rollback never silently does nothing.
 	AllowNoDown bool
-	// RejectChanged, if true, makes Plan and Exec return an error when an
-	// applied migration's Up section no longer matches the checksum
-	// recorded when it was applied, which means it was edited afterwards.
-	// Otherwise Status reports it as Changed, and Exec reports
-	// EventChanged and carries on. Mark ignores RejectChanged, so it can
-	// still repair the history table, for example by removing a changed
-	// migration's record and recording it again with its new checksum.
+	// RejectChanged, if true, makes Plan and Exec return an error wrapping
+	// ErrChanged when an applied migration's Up section no longer matches
+	// the checksum recorded when it was applied. Otherwise Status reports
+	// the migration as Changed, and Exec reports EventChanged and carries
+	// on. Mark ignores RejectChanged, so that it can still repair the
+	// history table, such as by recording an edited migration again with
+	// its new checksum.
 	RejectChanged bool
 	// ReuseConnection, if true, returns the connection to DB's pool after a
-	// call which ran a notransaction migration. By default the connection
-	// is closed instead, because statements which run outside a transaction
-	// can change session state, such as a SET in PostgreSQL or MySQL or a
-	// PRAGMA in SQLite, which would otherwise carry over to later queries.
-	// Set it for an in-memory SQLite database, which is deleted when its
-	// connection closes. A notransaction migration which fails always closes
-	// the connection.
+	// call which ran a notransaction section. By default the connection is
+	// closed instead, because statements run outside a transaction can
+	// change session state, such as with SET in PostgreSQL or MySQL or
+	// PRAGMA in SQLite, which would carry over to later queries. Set it for
+	// an in-memory SQLite database, which closing its connection deletes. A
+	// failed notransaction section always closes the connection.
 	ReuseConnection bool
 	// OnEvent, if set, is called as a call makes progress, for example to
-	// print it or to log it with LogEvents. Every call reports
-	// EventLockWaiting and EventLocked when Lock is set; Exec and Mark also
-	// report their migrations, and Exec reports each statement. It is
-	// called on the goroutine which made the call and, except for
-	// EventLockWaiting, while the lock is held, so it should return quickly.
+	// print it, or to log it with LogEvents. When Lock is set, every call
+	// reports EventLockWaiting and EventLocked. Exec and Mark also report
+	// their migrations, and Exec reports each statement. OnEvent runs on
+	// the goroutine which made the call and, except for EventLockWaiting,
+	// while the lock is held, so it should return quickly.
 	OnEvent func(Event)
 }
 
@@ -124,19 +123,20 @@ type Migrator struct {
 // value chooses every pending migration for Up, and only the most recently
 // applied migration for Down.
 type ExecOptions struct {
-	// Max, if above zero, is the most migrations to run.
+	// Max, if above zero, is the most migrations to choose. A negative Max
+	// is an error.
 	Max int
-	// Target, if set, is the ID of the migration to stop at. Up applies
-	// pending migrations up to and including Target. Down rolls back the
-	// migrations applied after Target and leaves Target applied.
+	// Target, if set, is the ID of the migration to stop at. Up chooses the
+	// pending migrations up to and including Target, which must be in the
+	// source. Down chooses the migrations applied after Target, which must
+	// be applied, and leaves Target applied.
 	Target string
-	// All, if true, makes Down roll back every applied migration. Up
-	// applies every pending migration without it. It can't be combined
-	// with Max or Target.
+	// All, if true, makes Down choose every applied migration. It has no
+	// effect on Up, and combining it with Max or Target is an error.
 	All bool
 }
 
-// MigrationState is whether a migration has been applied.
+// MigrationState is the state of a migration: pending, applied or missing.
 type MigrationState int
 
 const (
@@ -148,7 +148,8 @@ const (
 	Missing
 )
 
-// String returns the MigrationState as readable text.
+// String returns "pending", "applied" or "missing", or "MigrationState(n)"
+// for any other value.
 func (s MigrationState) String() string {
 	switch s {
 	case Pending:
@@ -162,27 +163,31 @@ func (s MigrationState) String() string {
 	}
 }
 
-// MigrationStatus describes one migration in the source or the history table.
+// MigrationStatus describes a migration in the source, the history table, or
+// both.
 type MigrationStatus struct {
-	// ID is the migration identifier.
+	// ID is the migration's ID.
 	ID string
 	// State is whether the migration is pending, applied or missing.
 	State MigrationState
-	// AppliedAt is when the migration was applied, or zero when it is
-	// pending.
+	// AppliedAt is when the migration was applied, in UTC, or zero when it
+	// is pending.
 	AppliedAt time.Time
 	// Checksum is the checksum recorded when the migration was applied, or
 	// empty when it is pending or none was recorded.
 	Checksum string
-	// Changed is true when the migration is applied and its Up section no
-	// longer matches the recorded Checksum, which means the migration was
-	// edited after it was applied.
+	// Changed reports whether the migration is applied and its Up section
+	// no longer matches the recorded Checksum, which means the migration
+	// was edited after it was applied. A Checksum which is not 64 lowercase
+	// hex digits, such as one in a format of a later release, never counts
+	// as changed.
 	Changed bool
-	// Duration is how long the migration's Up statements took when it was
-	// applied, in whole milliseconds rounded up, or zero when it is not
-	// known, such as for a migration which Mark recorded.
+	// Duration is how long the migration's Up statements took when Exec
+	// applied it, rounded up to whole milliseconds, so at least 1ms. It is
+	// zero when not known, such as for a migration which Mark recorded.
 	Duration time.Duration
-	// Migration is the migration from the source, or nil when it is missing.
+	// Migration is the migration from the source, or nil when it is
+	// missing.
 	Migration *Migration
 }
 
@@ -192,30 +197,32 @@ type EventKind int
 const (
 	// EventStarted is reported before a migration runs.
 	EventStarted EventKind = iota
-	// EventCompleted is reported after a migration and its change to the
-	// history table have completed.
+	// EventCompleted is reported after a migration has run and the history
+	// table has been updated.
 	EventCompleted
 	// EventFailed is reported when a migration fails. Err holds the error.
 	EventFailed
-	// EventChanged is reported before any migration runs, for each applied
-	// migration whose Up section no longer matches the checksum recorded
-	// when it was applied. It is a warning; the migrations still run.
+	// EventChanged is reported by Exec and Mark before any migration runs,
+	// for each applied migration whose Up section no longer matches the
+	// checksum recorded when it was applied. It is a warning: the call
+	// carries on.
 	EventChanged
-	// EventLockWaiting is reported before the lock is requested, so a
-	// caller can show that it may wait for another Migrator. It is only
-	// reported when Lock is set. Migration is nil.
+	// EventLockWaiting is reported before the lock is requested, so that a
+	// caller can show that it may wait for another Migrator. It is reported
+	// only when Lock is set. Migration is nil.
 	EventLockWaiting
-	// EventLocked is reported when the lock is held. Duration is how long
+	// EventLocked is reported once the lock is held. Duration is how long
 	// the wait took. Migration is nil.
 	EventLocked
-	// EventStatement is reported after each statement of a migration runs.
-	// SQL, Statement, Statements and Line describe it, and Duration is how
-	// long it took. A statement which fails is reported only by the
-	// EventFailed of its migration.
+	// EventStatement is reported by Exec after each statement which
+	// succeeds. SQL, Statement, Statements and Line describe the statement,
+	// and Duration is how long it took. A failed statement is reported only
+	// by the EventFailed of its migration.
 	EventStatement
 )
 
-// String returns the EventKind as readable text.
+// String returns the kind in lowercase words, such as "lock waiting", or
+// "EventKind(n)" for any other value.
 func (k EventKind) String() string {
 	switch k {
 	case EventStarted:
@@ -237,7 +244,7 @@ func (k EventKind) String() string {
 	}
 }
 
-// Event describes progress through a Migrator call, see Migrator.OnEvent.
+// Event describes progress through a Migrator call. See Migrator.OnEvent.
 type Event struct {
 	// Kind is what happened.
 	Kind EventKind
@@ -247,8 +254,8 @@ type Event struct {
 	// Migration is the migration the event is about, or nil for
 	// EventLockWaiting and EventLocked.
 	Migration *Migration
-	// Marked is true when the event comes from Mark, so no statements run.
-	// It is not set for EventLockWaiting and EventLocked.
+	// Marked is true when the event comes from Mark, which runs no
+	// statements. It is not set for EventLockWaiting and EventLocked.
 	Marked bool
 	// Duration is how long the migration took for EventCompleted and
 	// EventFailed, how long the statement took for EventStatement, and how
@@ -270,9 +277,9 @@ type Event struct {
 }
 
 // Status returns every migration in the source and the history table, sorted
-// by ID. It does not change the database. If the history table cannot be
-// read, for example because it does not exist yet, every migration in the
-// source is reported as pending.
+// by ID. It doesn't change the database. If the history table can't be read,
+// for example because it doesn't exist yet, every migration in the source is
+// reported as pending.
 func (m *Migrator) Status(ctx context.Context) ([]MigrationStatus, error) {
 	var statuses []MigrationStatus
 	err := m.session(ctx, false, func(s *session) error {
@@ -305,9 +312,10 @@ func (s *session) statuses() []MigrationStatus {
 	return statuses
 }
 
-// Plan returns the migrations which Exec would run, in the order it would run
-// them, without running them. It does not change the database. Like Status,
-// it treats a history table which cannot be read as having nothing applied.
+// Plan returns the migrations which Exec would run with the same arguments,
+// in the order it would run them, without running them. Like Status, it
+// doesn't change the database, and treats a history table which can't be
+// read as empty.
 func (m *Migrator) Plan(ctx context.Context, direction MigrationDirection, opts ExecOptions) ([]*Migration, error) {
 	var planned []*Migration
 	err := m.session(ctx, false, func(s *session) error {
@@ -318,27 +326,31 @@ func (m *Migrator) Plan(ctx context.Context, direction MigrationDirection, opts 
 	return planned, err
 }
 
-// Exec runs migrations in the given direction and returns the ones which
-// completed, which is fewer than planned if an error stops it. Up applies
-// pending migrations in ascending order by ID. Down rolls back applied
-// migrations in the reverse of the order they were applied; with no Max,
-// Target or All in opts it rolls back only the most recently applied one.
+// Exec runs migrations in the given direction, and returns the ones which
+// completed, which are fewer than planned if an error stops it. Up applies
+// pending migrations in ascending order of ID. Down rolls back applied
+// migrations, the most recently applied first. With empty opts, Down rolls
+// back only the most recently applied migration; Max, Target and All choose
+// more.
 //
-// Each migration runs in its own transaction with the change to the history
-// table, unless it is marked notransaction for that direction. Some
-// databases, such as MySQL and MariaDB, commit DDL statements as they run, so
-// a migration which fails part way through can leave earlier DDL statements
-// applied even when it runs in a transaction.
+// Each migration runs in its own transaction, together with its change to
+// the history table, unless its section is marked notransaction. Some
+// databases, such as MySQL and MariaDB, commit DDL statements as they run,
+// so on them a migration which fails part way through can leave its earlier
+// DDL statements applied, even in a transaction.
 func (m *Migrator) Exec(ctx context.Context, direction MigrationDirection, opts ExecOptions) ([]*Migration, error) {
 	return m.exec(ctx, direction, opts, false)
 }
 
 // Mark changes the history table as Exec would, without running any
-// migration statements: Up records the chosen migrations as applied and Down
-// removes their records. It chooses migrations like Exec and returns the ones
-// it changed. Use it to start using migrasql on a database whose schema
-// already exists, by marking the migrations which created it, or to repair
-// the history table.
+// migration statements: Up records the chosen migrations as applied, with no
+// duration, and Down removes their records. It chooses migrations as Exec
+// does, except that it ignores RejectChanged, accepts migrations without
+// Down statements and, with AllowMissing, removes the records of missing
+// migrations, which it returns with only their ID set. It returns the
+// migrations it changed. Use it to adopt a database whose schema already
+// exists, by marking the migrations which created it, or to repair the
+// history table.
 func (m *Migrator) Mark(ctx context.Context, direction MigrationDirection, opts ExecOptions) ([]*Migration, error) {
 	return m.exec(ctx, direction, opts, true)
 }
@@ -637,7 +649,7 @@ func (m *Migrator) plan(s *session, direction MigrationDirection, opts ExecOptio
 	if !m.AllowMissing {
 		for _, id := range slices.Sorted(slices.Values(appliedIDs)) {
 			if byID[id] == nil {
-				return nil, fmt.Errorf("migrasql: applied migration %q is %w, set AllowMissing to ignore it", id, ErrMissing)
+				return nil, fmt.Errorf("migrasql: applied migration %q is %w; set AllowMissing to ignore it", id, ErrMissing)
 			}
 		}
 	}
@@ -702,10 +714,19 @@ func (m *Migrator) plan(s *session, direction MigrationDirection, opts ExecOptio
 			}
 			migration := byID[id]
 			if migration == nil {
-				return nil, fmt.Errorf("migrasql: applied migration %q is %w, so it cannot be rolled back", id, ErrMissing)
+				// AllowMissing is set, or the check above would have failed.
+				if !mark {
+					return nil, fmt.Errorf("migrasql: applied migration %q is %w, so it can't be rolled back; restore its file, or remove its record with Mark", id, ErrMissing)
+				}
+				// The ID comes from the history table, and run writes it
+				// into SQL, so it must follow the same rules as the source.
+				if err := checkID(id); err != nil {
+					return nil, err
+				}
+				migration = &Migration{ID: id}
 			}
 			if !mark && !m.AllowNoDown && len(migration.DownStatements) == 0 {
-				return nil, fmt.Errorf("migrasql: migration %q has %w, set AllowNoDown to only remove it from the history table", id, ErrNoDown)
+				return nil, fmt.Errorf("migrasql: migration %q has %w; set AllowNoDown to only remove it from the history table", id, ErrNoDown)
 			}
 			planned = append(planned, migration)
 		}

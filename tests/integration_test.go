@@ -399,6 +399,36 @@ func TestIntegrationFailureRollsBack(t *testing.T) {
 // TestIntegrationDownWithPendingHole reproduces a pending migration between
 // applied ones, as after merging a branch, and checks that Down never applies
 // it or records it.
+// TestIntegrationMarkMissing checks that Mark removes the record of a
+// migration whose file is gone, while Exec refuses to roll it back.
+func TestIntegrationMarkMissing(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, e engine) {
+		ctx := t.Context()
+		db, _ := e.open(t)
+		a := &migrasql.Migration{ID: "001_a", UpStatements: []string{"CREATE TABLE missing_a (id INTEGER PRIMARY KEY)"}, DownStatements: []string{"DROP TABLE missing_a"}}
+		b := &migrasql.Migration{ID: "002_b", UpStatements: []string{"CREATE TABLE missing_b (id INTEGER PRIMARY KEY)"}, DownStatements: []string{"DROP TABLE missing_b"}}
+		before := &migrasql.Migrator{DB: db, Lock: e.lock, Source: &migrasql.MemoryMigrationSource{Migrations: []*migrasql.Migration{a, b}}}
+		if done, err := before.Exec(ctx, migrasql.Up, migrasql.ExecOptions{}); err != nil || len(done) != 2 {
+			t.Fatalf("Exec(Up) = %q, %v, want both applied", ids(done), err)
+		}
+
+		m := &migrasql.Migrator{DB: db, Lock: e.lock, AllowMissing: true, Source: &migrasql.MemoryMigrationSource{Migrations: []*migrasql.Migration{a}}}
+		if _, err := m.Exec(ctx, migrasql.Down, migrasql.ExecOptions{}); !errors.Is(err, migrasql.ErrMissing) {
+			t.Fatalf("Exec(Down) error = %v, want ErrMissing", err)
+		}
+		done, err := m.Mark(ctx, migrasql.Down, migrasql.ExecOptions{})
+		if err != nil || !slices.Equal(ids(done), []string{"002_b"}) {
+			t.Fatalf("Mark(Down) = %q, %v, want 002_b", ids(done), err)
+		}
+		if got := states(t, m); len(got) != 1 || got["001_a"] != migrasql.Applied {
+			t.Errorf("Status() after Mark(Down) = %v, want only 001_a applied", got)
+		}
+		if _, err := db.Exec("SELECT id FROM missing_b"); err != nil {
+			t.Errorf("missing_b is gone, want Mark to leave it: %v", err)
+		}
+	})
+}
+
 func TestIntegrationDownWithPendingHole(t *testing.T) {
 	forEachEngine(t, func(t *testing.T, e engine) {
 		ctx := t.Context()
