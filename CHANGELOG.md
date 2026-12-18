@@ -6,15 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-The first preview release will be v0.9.0. It requires Go 1.26 or later.
+## [0.9.0] - 2026-12-18
+
+The first preview release. It requires Go 1.26 or later. The library has no dependencies outside the standard library; the `migrasql` command adds the pgx driver.
 
 ### Added
 
-- Applies plain SQL migrations with any `database/sql` driver for PostgreSQL and compatible databases, MySQL, MariaDB, or SQLite, using only the Go standard library. Each file has an Up section and an optional Down section, and files written for sql-migrate work as they are.
-- Splits files into statements without markers, including PostgreSQL dollar-quoted and `BEGIN ATOMIC` bodies, and the `BEGIN ... END` bodies of triggers, procedures, functions, and events. Client commands such as psql's `\set`, `COPY ... FROM STDIN`, and `DELIMITER` are errors.
-- Runs each migration in a transaction together with its history record, or outside one when marked `notransaction`, and records applied migrations in one history table whose SQL is the same on every supported database. Each record holds when the migration was applied, its checksum, and how long its Up statements took, which `MigrationStatus.Duration`, `status`, and `status -json` show.
-- Locks with a PostgreSQL advisory lock or MySQL's `GET_LOCK`, or asks the database which applies with `AutoLock`, so migrators that start at the same time wait for each other.
-- Reports applied migrations that were edited, by a checksum of their Up section's text, as a warning or, with `RejectChanged`, an error. Line endings, trailing spaces, and adding a Down section don't count as edits. Missing files, out-of-order migrations, and rollbacks without Down statements are errors unless allowed, and wrap `ErrChanged`, `ErrMissing`, `ErrOutOfOrder`, or `ErrNoDown`.
-- `Status`, `Plan`, `Exec`, and `Mark`, progress events through `OnEvent`, and `LogEvents` for `log/slog`. `Exec` with `Down` rolls back only the most recently applied migration unless `ExecOptions` sets `Max`, `Target`, or `All`.
-- Package `pgcheck` finds statements PostgreSQL won't run inside a transaction, without a database.
-- Package `cli` is the command line tool as a library, with the commands `up`, `down`, `redo`, `reset`, `status`, `mark`, `unmark`, `new`, `validate`, and `version`, and can run an application's embedded migrations as its own subcommand. Command `migrasql` builds it with the pgx driver.
+- Plain SQL migration files: an Up section after `-- +migrate Up` and an optional Down section after `-- +migrate Down`. Files written for sql-migrate work as they are. Migrations run in the text order of their filenames, and numbered names whose text order contradicts their numbers, such as `2_a.sql` and `10_b.sql`, are an error.
+- Statement splitting without markers: a `;` inside a string, a quoted name, a comment, parentheses, a dollar-quoted body, or the `BEGIN ... END` body of a trigger, procedure, function, or event doesn't end a statement. Client commands, such as psql's `\set`, `COPY ... FROM STDIN`, and the mysql client's `DELIMITER`, are errors.
+- Sources: `FSMigrationSource` reads any `fs.FS`, such as an `embed.FS`, `DirMigrationSource` reads a directory, and `MemoryMigrationSource` holds migrations built in Go.
+- `Migrator`: `Exec` applies or rolls back migrations, `Status` lists them as pending, applied, or missing, `Plan` returns what `Exec` would run, and `Mark` records or removes migrations without running them. `Exec` with `Down` rolls back one migration unless `ExecOptions` sets `Max`, `Target`, or `All`.
+- Transactions: each migration runs in a transaction together with its history record, unless it is marked `notransaction`. After a `notransaction` migration, the connection is closed rather than returned to the pool, so its session settings don't reach other queries.
+- One history table, `migrasql_migrations` by default, created with the same SQL on PostgreSQL, MySQL, MariaDB, and SQLite. It records when each migration was applied, a checksum of its Up section, and how long it took.
+- Locks: `PostgresLock` and `MySQLLock` make migrators that start at the same time wait for each other, and `AutoLock` asks the database which one applies.
+- Guard rails: an edited migration is reported by its checksum, as a warning or, with `RejectChanged`, an error. Missing files, out-of-order migrations, and rollbacks without Down statements are errors unless `AllowMissing`, `AllowOutOfOrder`, or `AllowNoDown` is set. The errors wrap `ErrChanged`, `ErrMissing`, `ErrOutOfOrder`, and `ErrNoDown`. With `AllowMissing`, `Mark` with `Down` removes the record of a migration whose file is gone.
+- Progress: `Migrator.OnEvent` reports each migration, statement, and wait for the lock, and `LogEvents` logs them with `log/slog`.
+- Package `pgcheck`: `Check` finds statements PostgreSQL won't run inside a transaction, such as `CREATE INDEX CONCURRENTLY`, `VACUUM`, and PostgreSQL 19's `REPACK (CONCURRENTLY)`, without a database, so a test can catch them.
+- Package `cli`: the command line tool as a library, with the commands `up`, `down`, `redo`, `reset`, `status`, `mark`, `unmark`, `new`, `validate`, and `version`. It picks the driver and the lock from the database URL, never prints the URL, and can run an application's embedded migrations as its own `migrate` subcommand.
+- Command `migrasql`: package `cli` with the pgx driver for PostgreSQL, ready for `go get -tool`.
+
+[Unreleased]: https://github.com/novabyte/migrasql/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/novabyte/migrasql/releases/tag/v0.9.0
