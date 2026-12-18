@@ -137,7 +137,7 @@ func notifyContext(parent context.Context) (context.Context, func() os.Signal) {
 }
 
 // exitStatus returns the status to exit with when Run returned code and
-// sig, if not nil, cancelled the command.
+// sig, if not nil, canceled the command.
 func exitStatus(code int, sig os.Signal) int {
 	if s, ok := sig.(syscall.Signal); ok && code != ExitOK {
 		return 128 + int(s)

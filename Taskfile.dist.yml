@@ -2,10 +2,11 @@ version: "3"
 
 tasks:
     default:
-        desc: "Format check, vet and test every Go module."
+        desc: "Format check, vet, lint and test every Go module."
         cmds:
         -   task: fmt
         -   task: vet
+        -   task: lint
         -   task: test
         preconditions:
         -   sh: 'go version'
@@ -29,6 +30,26 @@ tasks:
         -   sh: 'go version'
             msg: 'Go compiler must be installed, and on the system path.'
 
+    lint:
+        desc: "Run staticcheck on the library, tests, and CMD modules."
+        cmds:
+        - go tool -modfile=tests/go.mod staticcheck ./...
+        - cd tests && go tool staticcheck ./...
+        - cd cmd/migrasql && go tool -modfile=../../tests/go.mod staticcheck ./...
+        preconditions:
+        -   sh: 'go version'
+            msg: 'Go compiler must be installed, and on the system path.'
+
+    vulncheck:
+        desc: "Run govulncheck on the library, tests, and CMD modules (needs network access)."
+        cmds:
+        - go tool -modfile=tests/go.mod govulncheck ./...
+        - cd tests && go test -c -o ../bin/tests.test . && go tool govulncheck -mode binary ../bin/tests.test
+        - cd cmd/migrasql && go tool -modfile=../../tests/go.mod govulncheck ./...
+        preconditions:
+        -   sh: 'go version'
+            msg: 'Go compiler must be installed, and on the system path.'
+
     test:
         desc: "Run library, mocked, and database tests (set MIGRASQL_TEST_POSTGRES_URL or MIGRASQL_TEST_MYSQL_DSN for real databases)"
         cmds:
@@ -46,7 +67,7 @@ tasks:
         -   sh: 'go version'
             msg: 'Go compiler must be installed, and on the system path.'
         vars:
-            FUZZTIME: '{{ .FUZZTIME | default "60s" }}'
+            FUZZTIME: '{{ .FUZZTIME | default "30s" }}'
 
     build:
         desc: "Build the migrasql command."

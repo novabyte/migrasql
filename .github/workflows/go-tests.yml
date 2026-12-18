@@ -45,6 +45,17 @@ jobs:
             working-directory: cmd/migrasql
             run: go vet ./... && go build ./...
 
+        -   name: "Staticcheck library"
+            run: go tool -modfile=tests/go.mod staticcheck ./...
+
+        -   name: "Staticcheck tests module"
+            working-directory: tests
+            run: go tool staticcheck ./...
+
+        -   name: "Staticcheck command"
+            working-directory: cmd/migrasql
+            run: go tool -modfile=../../tests/go.mod staticcheck ./...
+
     library:
         runs-on: ubuntu-latest
         strategy:
@@ -63,8 +74,8 @@ jobs:
         -   name: "Run tests"
             run: go test -race -timeout 5m ./...
 
-        -   name: "Fuzz the SQL parser briefly"
-            run: go test -run '^$' -fuzz FuzzParse -fuzztime 30s ./internal/parse
+        -   name: "Fuzz the SQL parser for two minutes"
+            run: go test -run '^$' -fuzz FuzzParse -fuzztime 2m ./internal/parse
 
     databases:
         runs-on: ubuntu-latest
@@ -116,8 +127,8 @@ jobs:
                 MIGRASQL_TEST_MYSQL_DSN: "root:mysql@tcp(127.0.0.1:3306)/"
             run: go test -race -timeout 5m ./...
 
-        -   name: "Run MariaDB tests"
+        -   name: "Run mocked, MariaDB and SQLite tests"
             working-directory: tests
             env:
                 MIGRASQL_TEST_MYSQL_DSN: "root:mariadb@tcp(127.0.0.1:3307)/"
-            run: go test -race -timeout 5m -run Integration ./...
+            run: go test -race -timeout 5m ./...

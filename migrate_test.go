@@ -440,7 +440,7 @@ func TestFSMigrationSource(t *testing.T) {
 	cancel()
 	source := &FSMigrationSource{FileSystem: fstest.MapFS{"1_a.sql": {Data: []byte(up)}}}
 	if got, err := source.Load(ctx); !errors.Is(err, context.Canceled) {
-		t.Errorf("Load() with a cancelled context = %q, %v, want context.Canceled", migrationIDs(got), err)
+		t.Errorf("Load() with a canceled context = %q, %v, want context.Canceled", migrationIDs(got), err)
 	}
 }
 

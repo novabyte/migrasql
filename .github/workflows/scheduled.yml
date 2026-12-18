@@ -1,0 +1,58 @@
+name: "Scheduled"
+
+on:
+    schedule:
+    -   cron: "17 3 * * *"
+    workflow_dispatch:
+
+permissions:
+    contents: "read"
+
+jobs:
+    fuzz:
+        runs-on: ubuntu-latest
+        timeout-minutes: 30
+        steps:
+        -   name: "Checkout repository"
+            uses: actions/checkout@v7
+
+        -   name: "Set up Go toolchain"
+            uses: actions/setup-go@v7
+            with:
+                go-version: "stable"
+                cache-dependency-path: "**/go.sum"
+
+        -   name: "Fuzz the SQL parser for twenty minutes"
+            run: go test -run '^$' -fuzz FuzzParse -fuzztime 20m ./internal/parse
+
+        -   name: "Upload failing fuzz inputs"
+            if: failure()
+            uses: actions/upload-artifact@v7
+            with:
+                name: "fuzz-FuzzParse"
+                path: "internal/parse/testdata/fuzz"
+                if-no-files-found: "ignore"
+
+    govulncheck:
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        steps:
+        -   name: "Checkout repository"
+            uses: actions/checkout@v7
+
+        -   name: "Set up Go toolchain"
+            uses: actions/setup-go@v7
+            with:
+                go-version: "stable"
+                cache-dependency-path: "**/go.sum"
+
+        -   name: "Govulncheck library"
+            run: go tool -modfile=tests/go.mod govulncheck ./...
+
+        -   name: "Govulncheck tests module"
+            working-directory: tests
+            run: go test -c -o "$RUNNER_TEMP/tests.test" . && go tool govulncheck -mode binary "$RUNNER_TEMP/tests.test"
+
+        -   name: "Govulncheck command"
+            working-directory: cmd/migrasql
+            run: go tool -modfile=../../tests/go.mod govulncheck ./...

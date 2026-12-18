@@ -174,7 +174,7 @@ func urlScheme(rawURL string) string {
 }
 
 // postgresDSN writes the scheme of a postgres:// or postgresql:// URL in
-// lowercase. PostgreSQL drivers only recognise a URL by its lowercase prefix
+// lowercase. PostgreSQL drivers only recognize a URL by its lowercase prefix
 // and read anything else as keyword=value settings, which would send the
 // credentials to the server as the name of a setting, so a URL without "//"
 // is an error too.

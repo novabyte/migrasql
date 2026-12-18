@@ -143,7 +143,7 @@ func TestExitStatus(t *testing.T) {
 func TestNotifyContext(t *testing.T) {
 	ctx, stop := notifyContext(t.Context())
 	if sig := stop(); sig != nil || ctx.Err() == nil {
-		t.Errorf("stop() = %v, context error %v, want no signal and the context cancelled", sig, ctx.Err())
+		t.Errorf("stop() = %v, context error %v, want no signal and the context canceled", sig, ctx.Err())
 	}
 
 	if runtime.GOOS == "windows" {

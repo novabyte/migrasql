@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/novabyte/migrasql"
-	"github.com/pashagolub/pgxmock/v4"
+	"github.com/pashagolub/pgxmock/v6"
 )
 
 const (
@@ -251,7 +251,7 @@ func TestStatusCancelledDuringProbe(t *testing.T) {
 	defer cancel()
 	statuses, err := migratorFor(db, migrasql.PostgresLock, testMigrations()).Status(ctx)
 	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "check history table") {
-		t.Fatalf("Status() = %d entries, error = %v, want the check cancelled", len(statuses), err)
+		t.Fatalf("Status() = %d entries, error = %v, want the check canceled", len(statuses), err)
 	}
 	finish(t, db, mock, false)
 }
@@ -482,7 +482,7 @@ func TestUnlocksAfterCancel(t *testing.T) {
 	defer cancel()
 	_, err := migratorFor(db, migrasql.PostgresLock, nil).Exec(ctx, migrasql.Up, migrasql.ExecOptions{})
 	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Exec() error = %v, want the query cancelled", err)
+		t.Fatalf("Exec() error = %v, want the query canceled", err)
 	}
 	if strings.Contains(err.Error(), "unlock") {
 		t.Errorf("Exec() error = %q, want the unlock to succeed", err)
@@ -704,24 +704,24 @@ func TestAutoLock(t *testing.T) {
 
 	// The database is asked with the caller's context, so an error caused by
 	// its end must be reported as that rather than as an unknown database.
-	cancelled := []struct {
+	canceled := []struct {
 		name   string
 		expect func(pgxmock.PgxConnIface)
 	}{
 		{
-			name: "cancelled during version",
+			name: "canceled during version",
 			expect: func(mock pgxmock.PgxConnIface) {
 				mock.ExpectQuery("SELECT version()").WillReturnRows(versionRows("PostgreSQL 17.2")).WillDelayFor(time.Minute)
 			},
 		}, {
-			name: "cancelled during sqlite_version",
+			name: "canceled during sqlite_version",
 			expect: func(mock pgxmock.PgxConnIface) {
 				mock.ExpectQuery("SELECT version()").WillReturnError(noFunction)
 				mock.ExpectQuery("SELECT sqlite_version()").WillReturnRows(pgxmock.NewRows([]string{"sqlite_version()"}).AddRow("3.46.0")).WillDelayFor(time.Minute)
 			},
 		},
 	}
-	for _, tt := range cancelled {
+	for _, tt := range canceled {
 		t.Run(tt.name, func(t *testing.T) {
 			db, mock := newMock(t)
 			tt.expect(mock)

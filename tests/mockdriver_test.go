@@ -13,7 +13,7 @@ import (
 	"sync"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/pashagolub/pgxmock/v4"
+	"github.com/pashagolub/pgxmock/v6"
 )
 
 // mockConnector serves a single pgxmock connection to database/sql, so the
