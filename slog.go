@@ -59,7 +59,7 @@ func LogEvents(logger *slog.Logger) func(Event) {
 			}
 		case EventStatement:
 			attrs = append(attrs,
-				slog.Int("statement", event.StatementNumber),
+				slog.Int("statement", event.Statement),
 				slog.Int("statements", event.Statements),
 			)
 			if event.Line > 0 {
@@ -67,7 +67,7 @@ func LogEvents(logger *slog.Logger) func(Event) {
 			}
 			attrs = append(attrs,
 				slog.Duration("duration", event.Duration),
-				slog.String("sql", event.Statement),
+				slog.String("sql", event.SQL),
 			)
 		}
 		logger.LogAttrs(ctx, level, msg, attrs...)

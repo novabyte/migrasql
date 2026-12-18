@@ -118,13 +118,13 @@ func TestLogEvents(t *testing.T) {
 			attrs: map[string]any{"duration": float64(2 * time.Second)},
 		}, {
 			name:  "statement",
-			event: Event{Kind: EventStatement, Direction: Down, Migration: migration, Statement: "DROP TABLE a", StatementNumber: 2, Statements: 3, Line: 7, Duration: time.Millisecond},
+			event: Event{Kind: EventStatement, Direction: Down, Migration: migration, SQL: "DROP TABLE a", Statement: 2, Statements: 3, Line: 7, Duration: time.Millisecond},
 			level: "DEBUG",
 			msg:   "statement completed",
 			attrs: with(map[string]any{"statement": float64(2), "statements": float64(3), "line": float64(7), "duration": float64(time.Millisecond), "sql": "DROP TABLE a"}),
 		}, {
 			name:  "statement without a line",
-			event: Event{Kind: EventStatement, Direction: Down, Migration: migration, Statement: "DROP TABLE a", StatementNumber: 1, Statements: 1},
+			event: Event{Kind: EventStatement, Direction: Down, Migration: migration, SQL: "DROP TABLE a", Statement: 1, Statements: 1},
 			level: "DEBUG",
 			msg:   "statement completed",
 			attrs: with(map[string]any{"statement": float64(1), "statements": float64(1), "duration": float64(0), "sql": "DROP TABLE a"}),
@@ -161,7 +161,7 @@ func TestLogEventsLevel(t *testing.T) {
 		Event{Kind: EventLockWaiting},
 		Event{Kind: EventLocked},
 		Event{Kind: EventStarted, Migration: migration},
-		Event{Kind: EventStatement, Migration: migration, Statement: "CREATE USER app PASSWORD 'secret'"},
+		Event{Kind: EventStatement, Migration: migration, SQL: "CREATE USER app PASSWORD 'secret'"},
 		Event{Kind: EventCompleted, Migration: migration},
 	)
 	var msgs []string

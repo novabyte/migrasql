@@ -655,11 +655,11 @@ func (r *runner) printEvent(event migrasql.Event) {
 		}
 	case migrasql.EventStatement:
 		if r.cfg.verbose {
-			location := fmt.Sprintf("statement %d of %d", event.StatementNumber, event.Statements)
+			location := fmt.Sprintf("statement %d of %d", event.Statement, event.Statements)
 			if event.Line > 0 {
 				location += fmt.Sprintf(" on line %d", event.Line)
 			}
-			fmt.Fprintf(r.stdout, "  %s (%s): %s\n", location, event.Duration.Round(time.Millisecond), abbreviate(event.Statement))
+			fmt.Fprintf(r.stdout, "  %s (%s): %s\n", location, event.Duration.Round(time.Millisecond), abbreviate(event.SQL))
 		}
 	case migrasql.EventCompleted:
 		fmt.Fprintf(r.stdout, "%sdone (%s)\n", indent, event.Duration.Round(time.Millisecond))

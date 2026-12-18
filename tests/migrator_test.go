@@ -921,7 +921,7 @@ func describeEvent(event migrasql.Event) string {
 	}
 	text := event.Kind.String() + " " + event.Direction.String() + " " + event.Migration.ID
 	if event.Kind == migrasql.EventStatement {
-		text += fmt.Sprintf(" %d of %d: %s", event.StatementNumber, event.Statements, event.Statement)
+		text += fmt.Sprintf(" %d of %d: %s", event.Statement, event.Statements, event.SQL)
 	}
 	return text
 }

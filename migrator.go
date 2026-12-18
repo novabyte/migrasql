@@ -209,9 +209,9 @@ const (
 	// the wait took. Migration is nil.
 	EventLocked
 	// EventStatement is reported after each statement of a migration runs.
-	// Statement, StatementNumber, Statements and Line describe it, and
-	// Duration is how long it took. A statement which fails is reported
-	// only by the EventFailed of its migration.
+	// SQL, Statement, Statements and Line describe it, and Duration is how
+	// long it took. A statement which fails is reported only by the
+	// EventFailed of its migration.
 	EventStatement
 )
 
@@ -255,11 +255,11 @@ type Event struct {
 	Duration time.Duration
 	// Err is the error, for EventFailed.
 	Err error
-	// Statement is the SQL text of the statement, for EventStatement.
-	Statement string
-	// StatementNumber is the position of the statement in its migration,
+	// SQL is the text of the statement, for EventStatement.
+	SQL string
+	// Statement is the position of the statement in its migration,
 	// counting from 1, for EventStatement.
-	StatementNumber int
+	Statement int
 	// Statements is how many statements the migration runs in this
 	// direction, for EventStatement.
 	Statements int
@@ -723,14 +723,14 @@ func (m *Migrator) run(ctx context.Context, s *session, migration *Migration, di
 				return fmt.Errorf("migrasql: %s %s: %s: %w", direction, migration.ID, location, err)
 			}
 			m.report(Event{
-				Kind:            EventStatement,
-				Direction:       direction,
-				Migration:       migration,
-				Duration:        time.Since(start),
-				Statement:       statement,
-				StatementNumber: i + 1,
-				Statements:      len(statements),
-				Line:            line,
+				Kind:       EventStatement,
+				Direction:  direction,
+				Migration:  migration,
+				Duration:   time.Since(start),
+				SQL:        statement,
+				Statement:  i + 1,
+				Statements: len(statements),
+				Line:       line,
 			})
 		}
 		if _, err := exec.ExecContext(ctx, record); err != nil {
