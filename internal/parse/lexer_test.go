@@ -92,10 +92,10 @@ func TestLex(t *testing.T) {
 			},
 		}, {
 			name:  "hash comments at the start of a line",
-			input: "# note\r\n#\n  \t# it's; indented\n#",
+			input: "# note\r\n#\n  \t# it's; indented\n#\r# after a carriage return\rx",
 			want: []Token{
 				{Type: Comment, Val: " note"}, {Type: Comment, Val: ""}, {Type: Comment, Val: " it's; indented"},
-				{Type: Comment, Val: ""},
+				{Type: Comment, Val: ""}, {Type: Comment, Val: " after a carriage return"}, {Type: Ident, Val: "x"},
 			},
 		}, {
 			name:  "hash operators",
@@ -111,10 +111,10 @@ func TestLex(t *testing.T) {
 			want:  []Token{{Type: Comment, Val: "/* a /* b */ c */"}, {Type: Ident, Val: "x"}},
 		}, {
 			name:  "hints",
-			input: "/*!40101 SET */ /*+ INDEX(t idx) */ /* ! no */ /* + no */ /**/",
+			input: "/*!40101 SET */ /*+ INDEX(t idx) */ /*M!100301 PAGE_COMPRESSED=1 */ /* ! no */ /* + no */ /*m! no */ /**/",
 			want: []Token{
-				{Type: Hint, Val: "/*!40101 SET */"}, {Type: Hint, Val: "/*+ INDEX(t idx) */"},
-				{Type: Comment, Val: "/* ! no */"}, {Type: Comment, Val: "/* + no */"}, {Type: Comment, Val: "/**/"},
+				{Type: Hint, Val: "/*!40101 SET */"}, {Type: Hint, Val: "/*+ INDEX(t idx) */"}, {Type: Hint, Val: "/*M!100301 PAGE_COMPRESSED=1 */"},
+				{Type: Comment, Val: "/* ! no */"}, {Type: Comment, Val: "/* + no */"}, {Type: Comment, Val: "/*m! no */"}, {Type: Comment, Val: "/**/"},
 			},
 		}, {
 			name:  "directive block comment is not a hint",

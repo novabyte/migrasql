@@ -27,8 +27,9 @@ const (
 	EOF TokenType = iota
 	Comment
 	Error
-	// Hint is a block comment which the database reads, either a MySQL
-	// executable comment "/*! */" or an optimizer hint "/*+ */".
+	// Hint is a block comment which the database reads: a MySQL executable
+	// comment "/*! */", a MariaDB one "/*M! */" or an optimizer hint
+	// "/*+ */".
 	Hint
 	// Ident is a word, which may be a keyword, or a quoted identifier
 	// including its double quotes or backticks.
@@ -264,9 +265,9 @@ func lexLineComment(introducer int) stateFn {
 func (l *Lexer) atLineStart() bool {
 	for i := l.start - 1; i >= 0; i-- {
 		switch l.input[i] {
-		case '\n':
+		case '\n', '\r':
 			return true
-		case ' ', '\t', '\r', '\f', '\v':
+		case ' ', '\t', '\f', '\v':
 		default:
 			return false
 		}
@@ -313,7 +314,7 @@ func lexBlockComment(l *Lexer) stateFn {
 				// A directive written as /*+migrate Down*/, in any case,
 				// looks like an optimizer hint, but it is for the migration
 				// parser.
-				if strings.HasPrefix(body, "/*!") ||
+				if strings.HasPrefix(body, "/*!") || strings.HasPrefix(body, "/*M!") ||
 					(strings.HasPrefix(body, "/*+") && !hasPrefixFold(body[len("/*"):], directiveMarker)) {
 					l.emit(Hint, body)
 				} else {

@@ -151,15 +151,21 @@ func TestParse(t *testing.T) {
 			input:  "SELECT 5 # 3, data #>> '{a}'\n#- '{b}' FROM t;\nSELECT 1;",
 			bodies: []string{"SELECT 5 # 3, data #>> '{a}' #- '{b}' FROM t", "SELECT 1"},
 		}, {
+			name:   "hash comment after a carriage return",
+			input:  "UPDATE users SET plan = 1\r# legacy accounts\rWHERE id < 5;",
+			bodies: []string{"UPDATE users SET plan = 1 WHERE id < 5"},
+		}, {
 			name: "hints are kept",
 			input: `
 				/*!40101 SET NAMES utf8mb4 */;
 				CREATE TABLE t (id int) ENGINE=InnoDB /*!50100 PARTITION BY HASH(id) PARTITIONS 4 */;
+				CREATE TABLE u (id int) /*M!100301 PAGE_COMPRESSED=1 */;
 				SELECT /*+ INDEX(t idx) */ a FROM t /* plain */;
 			`,
 			bodies: []string{
 				"/*!40101 SET NAMES utf8mb4 */",
 				"CREATE TABLE t (id int) ENGINE=InnoDB /*!50100 PARTITION BY HASH(id) PARTITIONS 4 */",
+				"CREATE TABLE u (id int) /*M!100301 PAGE_COMPRESSED=1 */",
 				"SELECT /*+ INDEX(t idx) */ a FROM t",
 			},
 		}, {

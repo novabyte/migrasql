@@ -422,7 +422,7 @@ migrasql sends the lock statements and migration SQL without bind parameters, so
 **DDL is not transactional.** MySQL and MariaDB commit each DDL statement as it runs. A migration which fails part way through can leave earlier statements applied, even without `notransaction`. Keep each migration to one DDL statement where you can.
 
 > [!NOTE]
-> **MySQL users:** write comments in migration files with `--` (followed by a space, as MySQL requires) rather than `#`. A `#` comment is only recognised when it starts its own line. A `#` comment after SQL on the same line, such as `id int, # the key`, is passed through as SQL and can comment out the rest of the statement, or cause a parse error if the comment contains an apostrophe.
+> **MySQL users:** write comments in migration files with `--` (followed by a space, as MySQL requires) rather than `#`. A `#` comment is only recognised when it starts its own line and the `#` is followed by a space or the end of the line. Any other `#`, such as `#note` or `id int, # the key` after SQL on the same line, is passed through as SQL and can comment out the rest of the statement, or cause a parse error if the comment contains an apostrophe.
 >
 > ```sql
 > CREATE TABLE users (
@@ -438,6 +438,8 @@ ALTER TABLE users MODIFY email varchar(255) COMMENT 'the user''s login email';
 ```
 
 **Names in backticks** are read as quoted names, so they may contain `;`, `--` or quotes. This applies on every database, so a PostgreSQL operator whose name contains a backtick isn't supported.
+
+**Executable comments** are kept and sent to the database: MySQL's `/*! ... */`, MariaDB's `/*M! ... */` and optimizer hints `/*+ ... */`. Other comments are removed.
 
 **Stored programs:** write procedures, functions, triggers and events with ordinary `;` separators. The `DELIMITER` command belongs to the `mysql` command-line client and isn't SQL, so it is an error in a migration file. If the body is a single `IF`, `WHILE`, `LOOP`, `REPEAT` or `FOR` statement, wrap it in `BEGIN ... END`, otherwise its first `;` ends the statement:
 
