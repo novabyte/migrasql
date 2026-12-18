@@ -1,7 +1,7 @@
 migrasql
 ===
 
-> Plain SQL schema migrations for Go, as a library and a command line tool.
+> A minimal schema migration tool and library in Go.
 
 migrasql applies schema migrations to a database and records which ones have run. Each migration is a `.sql` file with the statements that apply it and, optionally, the statements that roll it back. migrasql splits each file into statements, runs each migration in a transaction together with its history record, and can hold a lock so that two deploys never migrate the same database at the same time.
 
@@ -71,8 +71,8 @@ migrasql requires Go 1.26 or later. These steps use PostgreSQL; for other databa
    ```
 
    ```
-   ID                               STATE    APPLIED AT
-   20261218090000_create_users.sql  applied  2026-12-18 09:05:12 UTC
+   ID                               STATE    APPLIED AT               DURATION
+   20261218090000_create_users.sql  applied  2026-12-18 09:05:12 UTC  2ms
 
    1 applied, 0 pending, 0 missing
    ```
@@ -80,19 +80,19 @@ migrasql requires Go 1.26 or later. These steps use PostgreSQL; for other databa
 5. Now add an `email text` column to the `CREATE TABLE` in the applied migration, and create a second migration with `go tool migrasql new index_users`. migrasql notices the edit by its checksum, so `status` reports it, and `up` warns before it applies the new migration:
 
    ```
-   ID                               STATE              APPLIED AT
-   20261218090000_create_users.sql  applied (changed)  2026-12-18 09:05:12 UTC
-   20261218091500_index_users.sql   pending            -
+   ID                               STATE              APPLIED AT               DURATION
+   20261218090000_create_users.sql  applied (changed)  2026-12-18 09:05:12 UTC  2ms
+   20261218091500_index_users.sql   pending            -                        -
 
    1 applied, 1 pending, 0 missing
    ```
 
    ```
-   warning: 20261218090000_create_users.sql was changed after it was applied, its Up statements no longer match the recorded checksum
+   warning: 20261218090000_create_users.sql was changed after it was applied, its Up section no longer matches the recorded checksum
    applying 20261218091500_index_users.sql ... done (3ms)
    ```
 
-   An applied migration never runs again, so the database still has no `email` column: put the change in a migration of its own and restore the edited file. In CI, `-reject-changed` turns the warning into an error before anything runs.
+   An applied migration never runs again, so the database still has no `email` column: put the change in a migration of its own and restore the edited file. The checksum covers the text of the Up section, comments included, but not line endings or trailing spaces, so a Windows checkout or an editor's cleanup doesn't trigger it. In CI, `-reject-changed` turns the warning into an error before anything runs.
 
 ## Usage
 
@@ -172,13 +172,12 @@ func migrate(ctx context.Context, db *sql.DB) error {
 
 | Method | What it does |
 |--------|--------------|
-| `Exec` | Applies (`Up`) or rolls back (`Down`) migrations. `ExecOptions` limits how many with `Max`, or where to stop with `Target`. |
-| `Status` | Lists each migration as pending, applied, or missing, and whether an applied one was edited. It doesn't change the database. |
+| `Exec` | Applies (`Up`) or rolls back (`Down`) migrations. `ExecOptions` limits how many with `Max`, where to stop with `Target`, or rolls back every one with `All`. |
+| `Status` | Lists each migration as pending, applied, or missing, with when it was applied, how long it took, and whether it was edited since. It doesn't change the database. |
 | `Plan` | Returns the migrations which `Exec` would run, without running them. |
 | `Mark` | Records migrations as applied, or removes them from the history, without running them. |
 
-> [!WARNING]
-> `Exec` with `Down` and no `Max` or `Target` rolls back **every** applied migration. To roll back only the last one, pass `migrasql.ExecOptions{Max: 1}`.
+`Exec` with `Down` rolls back only the most recently applied migration unless you pass `Max`, `Target`, or `All`, as the `down` command does, so a call without options can never empty a database.
 
 **Refusals.** When `Plan`, `Exec`, or `Mark` refuse to run, the error wraps `ErrChanged`, `ErrMissing`, `ErrOutOfOrder`, or `ErrNoDown`. A deploy can act on the reason, such as letting an operator approve a migration from a merged branch which sorts before applied ones:
 

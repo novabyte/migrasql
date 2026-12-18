@@ -4,6 +4,7 @@
 package parse
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -44,6 +45,17 @@ func FuzzParse(f *testing.F) {
 		}
 		for i := range stmts {
 			stmt := &stmts[i]
+			// Each token's offsets give its source text. A line comment's
+			// value leaves out its "--" or "#".
+			for _, token := range slices.Concat(stmt.Comments, stmt.Tokens) {
+				if token.Start < 0 || token.Start > token.End || token.End > len(input) {
+					t.Fatalf("statement %d: %s has offsets %d-%d, input is %d bytes", i, token, token.Start, token.End, len(input))
+				}
+				source := input[token.Start:token.End]
+				if source != token.Val && (token.Type != Comment || !strings.HasSuffix(source, token.Val)) {
+					t.Fatalf("statement %d: %s has source %q", i, token, source)
+				}
+			}
 			if len(stmt.Tokens) == 0 {
 				continue
 			}

@@ -34,14 +34,15 @@ func runCLI(t *testing.T, databaseURL string, args ...string) cliResult {
 }
 
 type cliStatus struct {
-	ID        string `json:"id"`
-	State     string `json:"state"`
-	AppliedAt string `json:"applied_at"`
-	Checksum  string `json:"checksum"`
-	Changed   bool   `json:"changed"`
+	ID         string `json:"id"`
+	State      string `json:"state"`
+	AppliedAt  string `json:"applied_at"`
+	Checksum   string `json:"checksum"`
+	Changed    bool   `json:"changed"`
+	DurationMS int64  `json:"duration_ms"`
 }
 
-func statusJSON(t *testing.T, databaseURL, dir string) map[string]string {
+func statusRecords(t *testing.T, databaseURL, dir string) []cliStatus {
 	t.Helper()
 	got := runCLI(t, databaseURL, "-dir", dir, "status", "-json")
 	if got.code != cli.ExitOK {
@@ -51,6 +52,12 @@ func statusJSON(t *testing.T, databaseURL, dir string) map[string]string {
 	if err := json.Unmarshal([]byte(got.stdout), &statuses); err != nil {
 		t.Fatalf("status -json output %q: %v", got.stdout, err)
 	}
+	return statuses
+}
+
+func statusJSON(t *testing.T, databaseURL, dir string) map[string]string {
+	t.Helper()
+	statuses := statusRecords(t, databaseURL, dir)
 	out := make(map[string]string, len(statuses))
 	for _, s := range statuses {
 		out[s.ID] = s.State
@@ -84,13 +91,13 @@ func TestIntegrationCLI(t *testing.T) {
 			t.Fatalf("up = %d\n%s\n%s", got.code, got.stdout, got.stderr)
 		}
 		e.check(t, db)
-		for id, state := range statusJSON(t, databaseURL, e.dir) {
-			if state != "applied" {
-				t.Errorf("status %s = %s, want applied", id, state)
+		for _, s := range statusRecords(t, databaseURL, e.dir) {
+			if s.State != "applied" || s.DurationMS < 1 {
+				t.Errorf("status %s = %s with duration_ms %d, want applied with a duration", s.ID, s.State, s.DurationMS)
 			}
 		}
 		got = runCLI(t, databaseURL, "-dir", e.dir, "status")
-		if got.code != cli.ExitOK || !strings.Contains(got.stdout, "applied, 0 pending, 0 missing") {
+		if got.code != cli.ExitOK || !strings.Contains(got.stdout, "APPLIED AT") || !strings.Contains(got.stdout, "DURATION") || !strings.Contains(got.stdout, "applied, 0 pending, 0 missing") {
 			t.Errorf("status = %d\n%s\n%s", got.code, got.stdout, got.stderr)
 		}
 
@@ -122,9 +129,10 @@ func TestIntegrationCLI(t *testing.T) {
 		if got.code != cli.ExitOK || strings.Count(got.stdout, "marking applied") != 2 {
 			t.Fatalf("mark -to = %d\n%s\n%s", got.code, got.stdout, got.stderr)
 		}
-		states := statusJSON(t, databaseURL, e.dir)
-		if states["001_widgets.sql"] != "applied" || states["002_seed.sql"] != "applied" {
-			t.Errorf("status after mark = %v", states)
+		for _, s := range statusRecords(t, databaseURL, e.dir) {
+			if applied := s.ID == "001_widgets.sql" || s.ID == "002_seed.sql"; (s.State == "applied") != applied || s.DurationMS != 0 {
+				t.Errorf("status after mark %s = %s with duration_ms %d, want applied = %t without a duration", s.ID, s.State, s.DurationMS, applied)
+			}
 		}
 		got = runCLI(t, databaseURL, "-dir", e.dir, "unmark", "-all")
 		if got.code != cli.ExitOK || strings.Count(got.stdout, "marking not applied") != 2 {

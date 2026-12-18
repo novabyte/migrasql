@@ -1,26 +1,30 @@
-name: "Release Check"
+# Copyright 2026 Chris Molozian, and migrasql Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+name: 'Release Check'
 
 on:
     push:
-        tags: [ "cmd/migrasql/v*" ]
+        tags:
+        - 'cmd/migrasql/v*'
+
+permissions:
+    contents: 'read'
 
 jobs:
     command-module:
-        runs-on: ubuntu-latest
+        name: 'command module'
+        runs-on: 'ubuntu-latest'
+        timeout-minutes: 10
         steps:
-        -   name: "Checkout repository"
-            uses: actions/checkout@v7
+        -   uses: 'actions/checkout@v7'
             with:
                 fetch-depth: 0
-
-        -   name: "Set up Go toolchain"
-            uses: actions/setup-go@v7
+        -   uses: 'actions/setup-go@v7'
             with:
-                go-version: "stable"
-                cache-dependency-path: "cmd/migrasql/go.sum"
-
-        -   name: "Check the command requires a released library"
-            working-directory: cmd/migrasql
+                cache-dependency-path: 'cmd/migrasql/go.sum'
+                go-version: 'stable'
+        -   name: 'Check the command requires a released library'
             run: |
                 if go mod edit -json | jq -e '.Replace' > /dev/null; then
                     echo "::error file=cmd/migrasql/go.mod::remove the replace directive before tagging the command, go install ignores it"
@@ -31,9 +35,9 @@ jobs:
                     echo "::error file=cmd/migrasql/go.mod::github.com/novabyte/migrasql ${version} is not a tag of this repository, tag the library first and require that version"
                     exit 1
                 fi
-
-        -   name: "Build the command as go install would"
-            working-directory: cmd/migrasql
+            working-directory: 'cmd/migrasql'
+        -   name: 'Build the command as go install would'
+            run: 'go build ./...'
+            working-directory: 'cmd/migrasql'
             env:
-                GOWORK: "off"
-            run: go build ./...
+                GOWORK: 'off'

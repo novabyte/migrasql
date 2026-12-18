@@ -651,7 +651,7 @@ func (r *runner) printEvent(event migrasql.Event) {
 	}
 	switch event.Kind {
 	case migrasql.EventChanged:
-		fmt.Fprintf(r.stderr, "warning: %s was changed after it was applied, its Up statements no longer match the recorded checksum\n", event.Migration.ID)
+		fmt.Fprintf(r.stderr, "warning: %s was changed after it was applied, its Up section no longer matches the recorded checksum\n", event.Migration.ID)
 	case migrasql.EventLockWaiting:
 		if r.cfg.verbose {
 			fmt.Fprintln(r.stderr, "waiting for the migration lock")
@@ -706,8 +706,8 @@ func (s *selection) register(fs *flag.FlagSet, direction migrasql.MigrationDirec
 // options returns the ExecOptions for the flags, given the names of the flags
 // on the command line.
 func (s *selection) options(direction migrasql.MigrationDirection, given map[string]bool) (migrasql.ExecOptions, error) {
-	// The library takes a Max of zero to mean no limit, so an explicit
-	// -n 0 would roll back every migration.
+	// The library takes a Max of zero to mean its default, every pending
+	// migration for Up, rather than none, so an explicit -n 0 is refused.
 	if given["n"] && s.max < 1 {
 		return migrasql.ExecOptions{}, usagef("-n is %d, want 1 or more", s.max)
 	}
@@ -716,7 +716,9 @@ func (s *selection) options(direction migrasql.MigrationDirection, given map[str
 		switch {
 		case s.all && (given["n"] || s.target != ""):
 			return opts, usagef("-all cannot be combined with -n or -to")
-		case s.all, s.target != "" && !given["n"]:
+		case s.all:
+			opts.Max, opts.All = 0, true
+		case s.target != "" && !given["n"]:
 			opts.Max = 0
 		}
 	}
@@ -878,7 +880,7 @@ func (r *runner) resetCommand(fs *flag.FlagSet) func(context.Context, []string) 
 		}
 		defer closeDB()
 
-		down, err := m.Exec(ctx, migrasql.Down, migrasql.ExecOptions{})
+		down, err := m.Exec(ctx, migrasql.Down, migrasql.ExecOptions{All: true})
 		if err != nil {
 			return err
 		}
@@ -902,11 +904,12 @@ func ids(migrations []*migrasql.Migration) []string {
 }
 
 type statusJSON struct {
-	ID        string    `json:"id"`
-	State     string    `json:"state"`
-	AppliedAt time.Time `json:"applied_at,omitzero"`
-	Checksum  string    `json:"checksum,omitempty"`
-	Changed   bool      `json:"changed"`
+	ID         string    `json:"id"`
+	State      string    `json:"state"`
+	AppliedAt  time.Time `json:"applied_at,omitzero"`
+	Checksum   string    `json:"checksum,omitempty"`
+	Changed    bool      `json:"changed"`
+	DurationMS int64     `json:"duration_ms,omitempty"`
 }
 
 func (r *runner) statusCommand(fs *flag.FlagSet) func(context.Context, []string) error {
@@ -947,7 +950,7 @@ func (r *runner) printStatus(statuses []migrasql.MigrationStatus, asJSON bool) e
 	if asJSON {
 		out := make([]statusJSON, 0, len(statuses))
 		for _, s := range statuses {
-			out = append(out, statusJSON{ID: s.ID, State: s.State.String(), AppliedAt: s.AppliedAt.UTC(), Checksum: s.Checksum, Changed: s.Changed})
+			out = append(out, statusJSON{ID: s.ID, State: s.State.String(), AppliedAt: s.AppliedAt.UTC(), Checksum: s.Checksum, Changed: s.Changed, DurationMS: s.Duration.Milliseconds()})
 		}
 		enc := json.NewEncoder(r.stdout)
 		enc.SetIndent("", "  ")
@@ -959,7 +962,7 @@ func (r *runner) printStatus(statuses []migrasql.MigrationStatus, asJSON bool) e
 		return nil
 	}
 	tw := tabwriter.NewWriter(r.stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tSTATE\tAPPLIED AT")
+	fmt.Fprintln(tw, "ID\tSTATE\tAPPLIED AT\tDURATION")
 	counts := map[migrasql.MigrationState]int{}
 	for _, s := range statuses {
 		counts[s.State]++
@@ -971,7 +974,11 @@ func (r *runner) printStatus(statuses []migrasql.MigrationStatus, asJSON bool) e
 		if !s.AppliedAt.IsZero() {
 			applied = s.AppliedAt.UTC().Format("2006-01-02 15:04:05 MST")
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", s.ID, state, applied)
+		duration := "-"
+		if s.Duration > 0 {
+			duration = s.Duration.String()
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", s.ID, state, applied, duration)
 	}
 	tw.Flush()
 	fmt.Fprintf(r.stdout, "\n%d applied, %d pending, %d missing\n", counts[migrasql.Applied], counts[migrasql.Pending], counts[migrasql.Missing])

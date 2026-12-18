@@ -312,26 +312,39 @@ func TestIntegrationLifecycle(t *testing.T) {
 		if got := states(t, m); countState(got, migrasql.Applied) != n {
 			t.Fatalf("Status() after Exec = %v, want %d applied", got, n)
 		}
-
-		done, err = m.Exec(ctx, migrasql.Down, migrasql.ExecOptions{Max: 1})
-		if err != nil {
-			t.Fatalf("Exec(Down, Max 1) error = %v", err)
+		durations := func(want bool) {
+			t.Helper()
+			statuses, err := m.Status(ctx)
+			if err != nil {
+				t.Fatalf("Status() error = %v", err)
+			}
+			for _, s := range statuses {
+				if (s.Duration > 0) != want || s.Duration%time.Millisecond != 0 {
+					t.Errorf("Status() %s has Duration %v, want a whole number of milliseconds = %t", s.ID, s.Duration, want)
+				}
+			}
 		}
-		if got, want := ids(done), []string{migrations[n-1].ID}; !slices.Equal(got, want) {
-			t.Errorf("Exec(Down, Max 1) = %q, want %q", got, want)
-		}
-		if done, err = m.Exec(ctx, migrasql.Up, migrasql.ExecOptions{}); err != nil || len(done) != 1 {
-			t.Fatalf("Exec(Up) again = %q, %v, want the last migration", ids(done), err)
-		}
+		durations(true)
 
 		done, err = m.Exec(ctx, migrasql.Down, migrasql.ExecOptions{})
 		if err != nil {
 			t.Fatalf("Exec(Down) error = %v", err)
 		}
+		if got, want := ids(done), []string{migrations[n-1].ID}; !slices.Equal(got, want) {
+			t.Errorf("Exec(Down) = %q, want only the last migration %q", got, want)
+		}
+		if done, err = m.Exec(ctx, migrasql.Up, migrasql.ExecOptions{}); err != nil || len(done) != 1 {
+			t.Fatalf("Exec(Up) again = %q, %v, want the last migration", ids(done), err)
+		}
+
+		done, err = m.Exec(ctx, migrasql.Down, migrasql.ExecOptions{All: true})
+		if err != nil {
+			t.Fatalf("Exec(Down, All) error = %v", err)
+		}
 		want := ids(migrations)
 		slices.Reverse(want)
 		if got := ids(done); !slices.Equal(got, want) {
-			t.Errorf("Exec(Down) = %q, want %q", got, want)
+			t.Errorf("Exec(Down, All) = %q, want %q", got, want)
 		}
 		if _, err := db.Exec("SELECT id FROM widgets"); err == nil {
 			t.Error("widgets still exists after rolling everything back")
@@ -343,11 +356,12 @@ func TestIntegrationLifecycle(t *testing.T) {
 		if got := states(t, m); countState(got, migrasql.Applied) != n {
 			t.Errorf("Status() after Mark = %v, want %d applied", got, n)
 		}
+		durations(false)
 		if _, err := db.Exec("SELECT id FROM widgets"); err == nil {
 			t.Error("Mark(Up) ran the migrations")
 		}
-		if done, err = m.Mark(ctx, migrasql.Down, migrasql.ExecOptions{}); err != nil || len(done) != n {
-			t.Fatalf("Mark(Down) = %q, %v", ids(done), err)
+		if done, err = m.Mark(ctx, migrasql.Down, migrasql.ExecOptions{All: true}); err != nil || len(done) != n {
+			t.Fatalf("Mark(Down, All) = %q, %v", ids(done), err)
 		}
 		if got := states(t, m); countState(got, migrasql.Pending) != n {
 			t.Errorf("Status() after Mark(Down) = %v, want %d pending", got, n)
@@ -417,15 +431,15 @@ func TestIntegrationDownWithPendingHole(t *testing.T) {
 			t.Error("hole_b exists, Down applied the pending migration")
 		}
 
-		done, err = m.Exec(ctx, migrasql.Down, migrasql.ExecOptions{})
+		done, err = m.Exec(ctx, migrasql.Down, migrasql.ExecOptions{All: true})
 		if err != nil {
-			t.Fatalf("Exec(Down) error = %v", err)
+			t.Fatalf("Exec(Down, All) error = %v", err)
 		}
 		if got, want := ids(done), []string{"001_a"}; !slices.Equal(got, want) {
-			t.Errorf("Exec(Down) = %q, want %q", got, want)
+			t.Errorf("Exec(Down, All) = %q, want %q", got, want)
 		}
 		if got := states(t, m); countState(got, migrasql.Pending) != 3 {
-			t.Errorf("Status() after Exec(Down) = %v, want everything pending", got)
+			t.Errorf("Status() after Exec(Down, All) = %v, want everything pending", got)
 		}
 		if _, err := db.Exec("SELECT id FROM hole_b"); err == nil {
 			t.Error("hole_b exists, Down applied the pending migration")

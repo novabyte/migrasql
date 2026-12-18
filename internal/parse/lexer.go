@@ -64,12 +64,16 @@ const (
 	GapNewline
 )
 
-// Token represents a single lexical item scanned.
+// Token represents a single lexical item scanned. Start and End are the byte
+// offsets of the token in the input given to NewLexer, so input[Start:End] is
+// its source text, including a line comment's "--" or "#".
 type Token struct {
-	Line int
-	Type TokenType
-	Val  string
-	Gap  Gap
+	Line  int
+	Type  TokenType
+	Val   string
+	Gap   Gap
+	Start int
+	End   int
 }
 
 // String returns the token for debugging output.
@@ -80,6 +84,7 @@ func (t Token) String() string {
 // Lexer represents the current cursor in the scanner.
 type Lexer struct {
 	input     string
+	base      int // the length of the byte order mark skipped before input
 	line      int
 	pos       int
 	start     int
@@ -96,8 +101,10 @@ const byteOrderMark = "\ufeff"
 // NewLexer constructs a Lexer which scans input. A byte order mark at the
 // start of input is skipped.
 func NewLexer(input string) *Lexer {
+	trimmed := strings.TrimPrefix(input, byteOrderMark)
 	return &Lexer{
-		input:     strings.TrimPrefix(input, byteOrderMark),
+		input:     trimmed,
+		base:      len(input) - len(trimmed),
 		line:      1,
 		startLine: 1,
 		state:     lexInitial,
@@ -109,7 +116,8 @@ func NewLexer(input string) *Lexer {
 func (l *Lexer) NextToken() Token {
 	for len(l.pending) == 0 {
 		if l.state == nil {
-			return Token{Line: l.line, Type: EOF}
+			end := l.base + len(l.input)
+			return Token{Line: l.line, Type: EOF, Start: end, End: end}
 		}
 		l.state = l.state(l)
 	}
@@ -123,7 +131,7 @@ func (l *Lexer) current() string {
 }
 
 func (l *Lexer) emit(t TokenType, val string) {
-	l.pending = append(l.pending, Token{Line: l.line, Type: t, Val: val, Gap: l.gap})
+	l.pending = append(l.pending, Token{Line: l.line, Type: t, Val: val, Gap: l.gap, Start: l.base + l.start, End: l.base + l.pos})
 	l.start, l.startLine = l.pos, l.line
 	if t == Comment {
 		l.widenGap(GapSpace)
@@ -156,7 +164,7 @@ func (l *Lexer) ignore() {
 // errorf emits an Error token on the line where the current token started,
 // and stops the lexer.
 func (l *Lexer) errorf(format string, args ...any) stateFn {
-	l.pending = append(l.pending, Token{Line: l.startLine, Type: Error, Val: fmt.Sprintf(format, args...)})
+	l.pending = append(l.pending, Token{Line: l.startLine, Type: Error, Val: fmt.Sprintf(format, args...), Start: l.base + l.start, End: l.base + l.pos})
 	return nil
 }
 

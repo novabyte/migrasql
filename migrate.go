@@ -57,20 +57,66 @@ type Migration struct {
 	// migration was read from a file, so errors can point at it.
 	upLines   []int
 	downLines []int
+	// upText is the normalized text of the Up section when the migration
+	// was read from a file, which Checksum hashes instead of UpStatements.
+	upText    string
+	hasUpText bool
 }
 
-// Checksum returns the SHA-256 digest of UpStatements, each followed by a NUL
-// byte, as 64 lowercase hex digits. It is stored in the history table when the
-// migration is applied, so a later change to the Up statements can be
-// reported. Statements read from files are compacted first, so changes to
-// comments and whitespace outside strings do not change the checksum.
+// Checksum returns the SHA-256 digest of the migration's Up section, as 64
+// lowercase hex digits. It is stored in the history table when the migration
+// is applied, so a later change to the Up section can be reported.
+//
+// For a migration read from a file, the digest covers the text of the Up
+// section, from after its directive to the next directive or the end of the
+// file. Line endings count as LF, and the spaces and tabs at the end of each
+// line, and the blank lines around the section, are left out, so a checkout
+// with other line endings, an editor which strips trailing spaces, or adding
+// a Down section doesn't change it. Any other edit does, including to
+// comments and indentation. For a migration built in Go, the digest covers
+// UpStatements, each followed by a NUL byte.
 func (m *Migration) Checksum() string {
 	h := sha256.New()
-	for _, statement := range m.UpStatements {
-		h.Write([]byte(statement))
-		h.Write([]byte{0})
+	if m.hasUpText {
+		h.Write([]byte(m.upText))
+	} else {
+		for _, statement := range m.UpStatements {
+			h.Write([]byte(statement))
+			h.Write([]byte{0})
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// sectionText normalizes the text of a section for its checksum: line endings
+// become LF, and the spaces and tabs at the end of each line, and the blank
+// lines around the section, are removed. It is part of the checksum format,
+// so changing it would report every applied migration read from a file as
+// changed.
+func sectionText(text string) string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimRight(line, " \t")
+	}
+	return strings.Trim(strings.Join(lines, "\n"), "\n")
+}
+
+// isChecksum reports whether a recorded checksum has the format Checksum
+// returns, 64 lowercase hex digits. Only such checksums are compared, so a
+// checksum in another format, such as one a later release writes, is never
+// reported as changed.
+func isChecksum(checksum string) bool {
+	if len(checksum) != hex.EncodedLen(sha256.Size) {
+		return false
+	}
+	for i := 0; i < len(checksum); i++ {
+		if c := checksum[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // StatementLine returns the line in the migration's file of the statement at
@@ -200,6 +246,8 @@ func parseMigration(id, input string) (*Migration, error) {
 	var (
 		current      *[]string
 		currentLines *[]int
+		upEnd        int // the offset after the Up directive
+		downStart    int // the offset of the Down directive
 	)
 	directiveLines := make(map[string]int, 2)
 	for _, statement := range statements {
@@ -217,9 +265,11 @@ func parseMigration(id, input string) (*Migration, error) {
 			case "Up":
 				migration.NoTransactionUp = directive.NoTransaction
 				current, currentLines = &migration.UpStatements, &migration.upLines
+				upEnd = comment.End
 			case "Down":
 				migration.NoTransactionDown = directive.NoTransaction
 				current, currentLines = &migration.DownStatements, &migration.downLines
+				downStart = comment.Start
 			}
 		}
 
@@ -244,6 +294,11 @@ func parseMigration(id, input string) (*Migration, error) {
 	if _, ok := directiveLines["Up"]; !ok {
 		return nil, fmt.Errorf("migrasql: %s: missing \"+migrate Up\" directive", id)
 	}
+	upStop := len(input)
+	if _, ok := directiveLines["Down"]; ok && downStart > upEnd {
+		upStop = downStart
+	}
+	migration.upText, migration.hasUpText = sectionText(input[upEnd:upStop]), true
 	return migration, nil
 }
 

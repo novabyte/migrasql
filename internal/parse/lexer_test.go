@@ -199,7 +199,8 @@ func TestLex(t *testing.T) {
 	}
 }
 
-// TestGap checks every field of each token, including the final EOF.
+// TestGap checks every field of each token, including its offsets and the
+// final EOF.
 func TestGap(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -210,39 +211,39 @@ func TestGap(t *testing.T) {
 			name:  "whitespace and comments",
 			input: "a b\n\tc/* x */d -- y\ne;f",
 			want: []Token{
-				{Line: 1, Type: Ident, Val: "a"},
-				{Line: 1, Type: Ident, Val: "b", Gap: GapSpace},
-				{Line: 2, Type: Ident, Val: "c", Gap: GapNewline},
-				{Line: 2, Type: Comment, Val: "/* x */"},
-				{Line: 2, Type: Ident, Val: "d", Gap: GapSpace},
-				{Line: 2, Type: Comment, Val: " y", Gap: GapSpace},
-				{Line: 3, Type: Ident, Val: "e", Gap: GapNewline},
-				{Line: 3, Type: Semicolon, Val: ";"},
-				{Line: 3, Type: Ident, Val: "f"},
-				{Line: 3, Type: EOF},
+				{Line: 1, Type: Ident, Val: "a", Start: 0, End: 1},
+				{Line: 1, Type: Ident, Val: "b", Gap: GapSpace, Start: 2, End: 3},
+				{Line: 2, Type: Ident, Val: "c", Gap: GapNewline, Start: 5, End: 6},
+				{Line: 2, Type: Comment, Val: "/* x */", Start: 6, End: 13},
+				{Line: 2, Type: Ident, Val: "d", Gap: GapSpace, Start: 13, End: 14},
+				{Line: 2, Type: Comment, Val: " y", Gap: GapSpace, Start: 15, End: 19},
+				{Line: 3, Type: Ident, Val: "e", Gap: GapNewline, Start: 20, End: 21},
+				{Line: 3, Type: Semicolon, Val: ";", Start: 21, End: 22},
+				{Line: 3, Type: Ident, Val: "f", Start: 22, End: 23},
+				{Line: 3, Type: EOF, Start: 23, End: 23},
 			},
 		}, {
 			name:  "whitespace characters",
 			input: "a b\tc\fd\ve\nf\r\ng\rh",
 			want: []Token{
-				{Line: 1, Type: Ident, Val: "a"},
-				{Line: 1, Type: Ident, Val: "b", Gap: GapSpace},
-				{Line: 1, Type: Ident, Val: "c", Gap: GapSpace},
-				{Line: 1, Type: Ident, Val: "d", Gap: GapSpace},
-				{Line: 1, Type: Ident, Val: "e", Gap: GapSpace},
-				{Line: 2, Type: Ident, Val: "f", Gap: GapNewline},
-				{Line: 3, Type: Ident, Val: "g", Gap: GapNewline},
-				{Line: 3, Type: Ident, Val: "h", Gap: GapNewline},
-				{Line: 3, Type: EOF},
+				{Line: 1, Type: Ident, Val: "a", Start: 0, End: 1},
+				{Line: 1, Type: Ident, Val: "b", Gap: GapSpace, Start: 2, End: 3},
+				{Line: 1, Type: Ident, Val: "c", Gap: GapSpace, Start: 4, End: 5},
+				{Line: 1, Type: Ident, Val: "d", Gap: GapSpace, Start: 6, End: 7},
+				{Line: 1, Type: Ident, Val: "e", Gap: GapSpace, Start: 8, End: 9},
+				{Line: 2, Type: Ident, Val: "f", Gap: GapNewline, Start: 10, End: 11},
+				{Line: 3, Type: Ident, Val: "g", Gap: GapNewline, Start: 13, End: 14},
+				{Line: 3, Type: Ident, Val: "h", Gap: GapNewline, Start: 15, End: 16},
+				{Line: 3, Type: EOF, Start: 16, End: 16},
 			},
 		}, {
 			name:  "byte order mark is skipped only at the start",
 			input: "\ufeff-- +migrate Up\nSELECT \ufeff",
 			want: []Token{
-				{Line: 1, Type: Comment, Val: " +migrate Up"},
-				{Line: 2, Type: Ident, Val: "SELECT", Gap: GapNewline},
-				{Line: 2, Type: Ident, Val: "\ufeff", Gap: GapSpace},
-				{Line: 2, Type: EOF},
+				{Line: 1, Type: Comment, Val: " +migrate Up", Start: 3, End: 17},
+				{Line: 2, Type: Ident, Val: "SELECT", Gap: GapNewline, Start: 18, End: 24},
+				{Line: 2, Type: Ident, Val: "\ufeff", Gap: GapSpace, Start: 25, End: 28},
+				{Line: 2, Type: EOF, Start: 28, End: 28},
 			},
 		},
 	}
@@ -275,8 +276,8 @@ func TestNextTokenAfterEnd(t *testing.T) {
 			for typ := l.NextToken().Type; typ != EOF && typ != Error; typ = l.NextToken().Type {
 			}
 			for range 3 {
-				if token := l.NextToken(); token.Type != EOF {
-					t.Fatalf("got %s, want EOF", token)
+				if token := l.NextToken(); token.Type != EOF || token.Start != len(tt.input) || token.End != len(tt.input) {
+					t.Fatalf("got %s at %d-%d, want EOF at %d", token, token.Start, token.End, len(tt.input))
 				}
 			}
 		})

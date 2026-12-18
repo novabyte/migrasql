@@ -87,9 +87,8 @@
 // [DirMigrationSource] reads a directory on disk through an os.Root, so a
 // symbolic link which leads outside the directory is an error.
 // [MemoryMigrationSource] holds migrations built in Go. Each of their
-// statements is sent as written, one string each, and the checksum covers
-// the text exactly, since only statements read from files are compacted.
-// Their errors have no line numbers.
+// statements is sent as written, one string each, their checksum covers
+// UpStatements, and their errors have no line numbers.
 //
 // A source of your own implements Load, which should stop with an error when
 // its context ends if it does slow work, such as reading from a network.
@@ -101,20 +100,21 @@
 // [Migrator.Exec] with [Up] applies the pending migrations in ascending order
 // of their IDs. ExecOptions.Target stops after that migration, which must be
 // in the source, and ExecOptions.Max applies at most that many. Exec with
-// [Down] rolls back applied migrations, the most recently applied first:
-// ExecOptions.Max rolls back at most that many, and ExecOptions.Target rolls
-// back the migrations applied after it and leaves it applied. With neither,
-// Down rolls back every applied migration, so to roll back only the last one
-// pass a Max of 1:
+// [Down] rolls back applied migrations, the most recently applied first. With
+// no options it rolls back only the most recently applied migration:
+// ExecOptions.Max rolls back at most that many, ExecOptions.Target rolls back
+// the migrations applied after it and leaves it applied, and ExecOptions.All
+// rolls back every applied migration:
 //
-//	rolledBack, err := migrator.Exec(ctx, migrasql.Down, migrasql.ExecOptions{Max: 1})
+//	rolledBack, err := migrator.Exec(ctx, migrasql.Down, migrasql.ExecOptions{All: true})
 //
 // Exec returns the migrations which completed, which are fewer than it
 // planned when one fails. [Migrator.Plan] returns the migrations which Exec
 // would run with the same options, in the order it would run them, without
 // running them. [Migrator.Status] lists every migration in the source and the
-// history table as [Pending], [Applied] or [Missing], with when it was applied
-// and whether it was changed since. Neither changes the database.
+// history table as [Pending], [Applied] or [Missing], with when it was
+// applied, how long it took, and whether it was changed since. Neither
+// changes the database.
 //
 // Before they run anything, Plan, Exec and [Migrator.Mark] refuse migrations
 // which are likely to be mistakes:
@@ -130,9 +130,9 @@
 //   - Rolling back a migration without Down statements is an error wrapping
 //     [ErrNoDown], unless Migrator.AllowNoDown is set, which then only removes
 //     the migration from the history table. Mark doesn't check this.
-//   - An applied migration whose Up statements were edited is an error
-//     wrapping [ErrChanged] only when Migrator.RejectChanged is set; see
-//     Changed Migrations.
+//   - An applied migration whose Up section was edited is an error wrapping
+//     [ErrChanged] only when Migrator.RejectChanged is set; see Changed
+//     Migrations.
 //
 // # Transactions and Failures
 //
@@ -165,14 +165,20 @@
 //	CREATE TABLE IF NOT EXISTS migrasql_migrations (
 //		id VARCHAR(191) NOT NULL PRIMARY KEY,
 //		applied_at VARCHAR(32) NOT NULL, -- UTC, such as 2026-03-12T12:00:00.000000Z
-//		checksum VARCHAR(64)             -- SHA-256 of the Up statements
+//		checksum VARCHAR(255),           -- SHA-256 of the Up section, in hex
+//		duration_ms BIGINT               -- how long the Up statements took, or NULL
 //	)
 //
 // The same SQL works on PostgreSQL, MySQL, MariaDB and SQLite, so no setting
 // depends on the database. applied_at is text in a fixed format, because no
-// timestamp type behaves the same way on all of them. Exec and Mark create the
-// table; Status and Plan only read it, so they also work on a read replica,
-// and report every migration as pending when the table doesn't exist yet.
+// timestamp type behaves the same way on all of them. duration_ms is rounded
+// up to a whole millisecond, and is NULL for a migration which Mark recorded.
+// The checksum column is wider than a SHA-256 digest, so that a later release
+// can store another format, which this one never reports as changed. The
+// Migrator names the columns it reads and writes, so it ignores any column a
+// later release adds. Exec and Mark create the table; Status and Plan only
+// read it, so they also work on a read replica, and report every migration as
+// pending when the table doesn't exist yet.
 //
 // Table and Schema are written into SQL without quotes, so they must be
 // lowercase letters, digits and underscores, start with a letter or
@@ -183,19 +189,28 @@
 //
 // # Changed Migrations
 //
-// The checksum is calculated from the Up statements without their comments
-// and extra whitespace, so reformatting a file doesn't change it. When an
-// applied migration's Up statements are edited, Status reports it as Changed,
-// and Exec reports [EventChanged] and carries on. An applied migration never
-// runs again, so the edit has no effect on the database; put the change in a
-// new migration and restore the file. With Migrator.RejectChanged, Plan and
-// Exec fail with [ErrChanged] instead, before they run anything.
+// The checksum of a migration read from a file covers the text of its Up
+// section, from after the Up directive to the next directive or the end of
+// the file. Line endings, spaces and tabs at the ends of lines, and blank
+// lines around the section don't count, so a checkout with other line
+// endings, an editor which strips trailing spaces, or adding a Down section
+// doesn't change it. Any other edit to the section does, including to its
+// comments and indentation. The text is hashed as written rather than as the
+// statements parsed from it, so a later release which splits or compacts
+// statements differently doesn't change it either.
 //
-// To keep an intended edit, such as a typo fixed in a string, record the
-// new checksum: Mark Down with the migration before the edited one as the
-// Target, or with no Target if there is none, then Mark Up with the last
-// applied migration as the Target, so no pending migration is recorded by
-// mistake. Mark ignores RejectChanged, so it can repair the history table.
+// When an applied migration's Up section is edited, Status reports it as
+// Changed, and Exec reports [EventChanged] and carries on. An applied
+// migration never runs again, so the edit has no effect on the database; put
+// the change in a new migration and restore the file. With
+// Migrator.RejectChanged, Plan and Exec fail with [ErrChanged] instead,
+// before they run anything.
+//
+// To keep an intended edit, such as a fixed comment, record the new checksum:
+// Mark Down with the migration before the edited one as the Target, or with
+// All if there is none, then Mark Up with the last applied migration as the
+// Target, so no pending migration is recorded by mistake. Mark ignores
+// RejectChanged, so it can repair the history table.
 //
 // # Adopting an Existing Database
 //
@@ -209,7 +224,8 @@
 // Mark chooses migrations as Exec would, and records each one with the
 // current time and its checksum without running a statement. The migrations
 // after the Target stay pending, and Exec applies them as usual. Mark with
-// Down removes records without rolling anything back. A project moving from
+// Down removes records without rolling anything back, the most recent one
+// unless Max, Target or All choose more. A project moving from
 // sql-migrate, whose files work as they are, adopts its database the same
 // way, with the last migration in sql-migrate's history as the Target.
 //
@@ -298,9 +314,12 @@
 // roll them all back, and apply them again:
 //
 //	migrator := &migrasql.Migrator{DB: db, Source: source}
-//	for _, direction := range []migrasql.MigrationDirection{migrasql.Up, migrasql.Down, migrasql.Up} {
-//		if _, err := migrator.Exec(t.Context(), direction, migrasql.ExecOptions{}); err != nil {
-//			t.Fatalf("%s: %v", direction, err)
+//	for _, step := range []struct {
+//		direction migrasql.MigrationDirection
+//		opts      migrasql.ExecOptions
+//	}{{migrasql.Up, migrasql.ExecOptions{}}, {migrasql.Down, migrasql.ExecOptions{All: true}}, {migrasql.Up, migrasql.ExecOptions{}}} {
+//		if _, err := migrator.Exec(t.Context(), step.direction, step.opts); err != nil {
+//			t.Fatalf("%s: %v", step.direction, err)
 //		}
 //	}
 //

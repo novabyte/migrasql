@@ -33,7 +33,7 @@ const unlockTimeout = 30 * time.Second
 // also name the migrations, and the Migrator field which allows them where
 // there is one.
 var (
-	// ErrChanged means an applied migration's Up statements no longer match
+	// ErrChanged means an applied migration's Up section no longer matches
 	// the checksum recorded when it was applied, and RejectChanged is set.
 	ErrChanged = errors.New("changed after being applied")
 	// ErrMissing means an applied migration is not in the source, and
@@ -95,7 +95,7 @@ type Migrator struct {
 	// nothing.
 	AllowNoDown bool
 	// RejectChanged, if true, makes Plan and Exec return an error when an
-	// applied migration's Up statements no longer match the checksum
+	// applied migration's Up section no longer matches the checksum
 	// recorded when it was applied, which means it was edited afterwards.
 	// Otherwise Status reports it as Changed, and Exec reports
 	// EventChanged and carries on. Mark ignores RejectChanged, so it can
@@ -120,7 +120,9 @@ type Migrator struct {
 	OnEvent func(Event)
 }
 
-// ExecOptions limits which migrations Plan, Exec and Mark choose.
+// ExecOptions limits which migrations Plan, Exec and Mark choose. The zero
+// value chooses every pending migration for Up, and only the most recently
+// applied migration for Down.
 type ExecOptions struct {
 	// Max, if above zero, is the most migrations to run.
 	Max int
@@ -128,6 +130,10 @@ type ExecOptions struct {
 	// pending migrations up to and including Target. Down rolls back the
 	// migrations applied after Target and leaves Target applied.
 	Target string
+	// All, if true, makes Down roll back every applied migration. Up
+	// applies every pending migration without it. It can't be combined
+	// with Max or Target.
+	All bool
 }
 
 // MigrationState is whether a migration has been applied.
@@ -168,10 +174,14 @@ type MigrationStatus struct {
 	// Checksum is the checksum recorded when the migration was applied, or
 	// empty when it is pending or none was recorded.
 	Checksum string
-	// Changed is true when the migration is applied and its Up statements
-	// no longer match the recorded Checksum, which means the migration was
+	// Changed is true when the migration is applied and its Up section no
+	// longer matches the recorded Checksum, which means the migration was
 	// edited after it was applied.
 	Changed bool
+	// Duration is how long the migration's Up statements took when it was
+	// applied, in whole milliseconds rounded up, or zero when it is not
+	// known, such as for a migration which Mark recorded.
+	Duration time.Duration
 	// Migration is the migration from the source, or nil when it is missing.
 	Migration *Migration
 }
@@ -188,7 +198,7 @@ const (
 	// EventFailed is reported when a migration fails. Err holds the error.
 	EventFailed
 	// EventChanged is reported before any migration runs, for each applied
-	// migration whose Up statements no longer match the checksum recorded
+	// migration whose Up section no longer matches the checksum recorded
 	// when it was applied. It is a warning; the migrations still run.
 	EventChanged
 	// EventLockWaiting is reported before the lock is requested, so a
@@ -279,14 +289,14 @@ func (s *session) statuses() []MigrationStatus {
 		known[migration.ID] = true
 		status := MigrationStatus{ID: migration.ID, State: Pending, Migration: migration}
 		if record, ok := s.applied[migration.ID]; ok {
-			status.State, status.AppliedAt, status.Checksum = Applied, record.at, record.checksum
+			status.State, status.AppliedAt, status.Checksum, status.Duration = Applied, record.at, record.checksum, record.duration
 			status.Changed = record.changed(migration)
 		}
 		statuses = append(statuses, status)
 	}
 	for id, record := range s.applied {
 		if !known[id] {
-			statuses = append(statuses, MigrationStatus{ID: id, State: Missing, AppliedAt: record.at, Checksum: record.checksum})
+			statuses = append(statuses, MigrationStatus{ID: id, State: Missing, AppliedAt: record.at, Checksum: record.checksum, Duration: record.duration})
 		}
 	}
 	slices.SortFunc(statuses, func(a, b MigrationStatus) int {
@@ -311,8 +321,8 @@ func (m *Migrator) Plan(ctx context.Context, direction MigrationDirection, opts 
 // Exec runs migrations in the given direction and returns the ones which
 // completed, which is fewer than planned if an error stops it. Up applies
 // pending migrations in ascending order by ID. Down rolls back applied
-// migrations in the reverse of the order they were applied; with no Max or
-// Target in opts it rolls back every applied migration.
+// migrations in the reverse of the order they were applied; with no Max,
+// Target or All in opts it rolls back only the most recently applied one.
 //
 // Each migration runs in its own transaction with the change to the history
 // table, unless it is marked notransaction for that direction. Some
@@ -378,13 +388,14 @@ type session struct {
 type appliedRecord struct {
 	at       time.Time
 	checksum string
+	duration time.Duration
 }
 
 // changed reports whether the migration no longer matches the checksum
-// recorded when it was applied. A record without a checksum never counts as
-// changed.
+// recorded when it was applied. A record without a checksum, or with one in
+// another format, never counts as changed.
 func (r appliedRecord) changed(migration *Migration) bool {
-	return r.checksum != "" && r.checksum != migration.Checksum()
+	return isChecksum(r.checksum) && r.checksum != migration.Checksum()
 }
 
 // session reads and checks the source, then on a single connection takes the
@@ -492,12 +503,17 @@ func checkName(field, name string) error {
 	return nil
 }
 
+// createTableSQL creates the history table. checksum is wider than the 64 hex
+// digits of Checksum so that a later release can store another format, and
+// duration_ms is NULL for a migration which Mark recorded.
 func createTableSQL(table string) string {
-	return fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (id VARCHAR(%d) NOT NULL PRIMARY KEY, applied_at VARCHAR(32) NOT NULL, checksum VARCHAR(64))", table, maxIDLength)
+	return fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (id VARCHAR(%d) NOT NULL PRIMARY KEY, applied_at VARCHAR(32) NOT NULL, checksum VARCHAR(255), duration_ms BIGINT)", table, maxIDLength)
 }
 
-// historyColumns are the columns of the history table which are read.
-const historyColumns = "id, applied_at, checksum"
+// historyColumns are the columns of the history table which are read and
+// written. They are always named, so a later release can add columns which
+// this one ignores.
+const historyColumns = "id, applied_at, checksum, duration_ms"
 
 // tableExists reports whether the history table can be read, using a query
 // which returns no rows. Databases report a missing table in different ways,
@@ -540,14 +556,15 @@ func readApplied(ctx context.Context, conn *sql.Conn, table string, applied map[
 
 	for rows.Next() {
 		var (
-			id        string
-			appliedAt appliedTime
-			checksum  sql.NullString
+			id         string
+			appliedAt  appliedTime
+			checksum   sql.NullString
+			durationMS sql.NullInt64
 		)
-		if err := rows.Scan(&id, &appliedAt, &checksum); err != nil {
+		if err := rows.Scan(&id, &appliedAt, &checksum, &durationMS); err != nil {
 			return fmt.Errorf("migrasql: read history table: %w", err)
 		}
-		applied[id] = appliedRecord{at: appliedAt.Time, checksum: checksum.String}
+		applied[id] = appliedRecord{at: appliedAt.Time, checksum: checksum.String, duration: time.Duration(max(durationMS.Int64, 0)) * time.Millisecond}
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("migrasql: read history table: %w", err)
@@ -564,6 +581,12 @@ const appliedAtLayout = "2006-01-02T15:04:05.000000Z"
 
 func formatAppliedAt(t time.Time) string {
 	return t.UTC().Format(appliedAtLayout)
+}
+
+// roundUpMilliseconds returns d in whole milliseconds, rounded up, and at least
+// one, so that a recorded duration is never zero, which means unknown.
+func roundUpMilliseconds(d time.Duration) int64 {
+	return max(1, int64((d+time.Millisecond-1)/time.Millisecond))
 }
 
 // appliedTime scans an applied_at value written with appliedAtLayout.
@@ -596,6 +619,9 @@ func (m *Migrator) plan(s *session, direction MigrationDirection, opts ExecOptio
 	if opts.Max < 0 {
 		return nil, fmt.Errorf("migrasql: Max is %d, want zero or more", opts.Max)
 	}
+	if opts.All && (opts.Max > 0 || opts.Target != "") {
+		return nil, errors.New("migrasql: All cannot be combined with Max or Target")
+	}
 
 	byID := make(map[string]*Migration, len(s.migrations))
 	for _, migration := range s.migrations {
@@ -624,9 +650,9 @@ func (m *Migrator) plan(s *session, direction MigrationDirection, opts ExecOptio
 		}
 		switch {
 		case len(changed) == 1:
-			return nil, fmt.Errorf("migrasql: applied migration %s was %w, its Up statements no longer match the recorded checksum; restore it, or unset RejectChanged to only warn", changed[0], ErrChanged)
+			return nil, fmt.Errorf("migrasql: applied migration %s was %w, its Up section no longer matches the recorded checksum; restore it, or unset RejectChanged to only warn", changed[0], ErrChanged)
 		case len(changed) > 1:
-			return nil, fmt.Errorf("migrasql: applied migrations %s were %w, their Up statements no longer match the recorded checksums; restore them, or unset RejectChanged to only warn", strings.Join(changed, ", "), ErrChanged)
+			return nil, fmt.Errorf("migrasql: applied migrations %s were %w, their Up sections no longer match the recorded checksums; restore them, or unset RejectChanged to only warn", strings.Join(changed, ", "), ErrChanged)
 		}
 	}
 
@@ -666,8 +692,12 @@ func (m *Migrator) plan(s *session, direction MigrationDirection, opts ExecOptio
 				return nil, fmt.Errorf("migrasql: target migration %q is not applied", opts.Target)
 			}
 		}
+		limit := opts.Max
+		if limit == 0 && opts.Target == "" && !opts.All {
+			limit = 1
+		}
 		for _, id := range slices.Backward(appliedIDs) {
-			if (opts.Target != "" && id == opts.Target) || (opts.Max > 0 && len(planned) == opts.Max) {
+			if (opts.Target != "" && id == opts.Target) || (limit > 0 && len(planned) == limit) {
 				break
 			}
 			migration := byID[id]
@@ -693,16 +723,15 @@ type execer interface {
 // table. If mark is true only the history table changes.
 func (m *Migrator) run(ctx context.Context, s *session, migration *Migration, direction MigrationDirection, mark bool) error {
 	statements, noTransaction := migration.UpStatements, migration.NoTransactionUp
-	record := "INSERT INTO " + s.table + " (" + historyColumns + ") VALUES (" + literal(migration.ID) + ", " + literal(formatAppliedAt(time.Now())) + ", " + literal(migration.Checksum()) + ")"
 	if direction == Down {
 		statements, noTransaction = migration.DownStatements, migration.NoTransactionDown
-		record = "DELETE FROM " + s.table + " WHERE id = " + literal(migration.ID)
 	}
 	if mark {
 		statements, noTransaction = nil, false
 	}
 
 	execAll := func(exec execer) error {
+		started := time.Now()
 		for i, statement := range statements {
 			line := migration.StatementLine(direction, i)
 			start := time.Now()
@@ -723,6 +752,14 @@ func (m *Migrator) run(ctx context.Context, s *session, migration *Migration, di
 				Statements: len(statements),
 				Line:       line,
 			})
+		}
+		record := "DELETE FROM " + s.table + " WHERE id = " + literal(migration.ID)
+		if direction == Up {
+			durationMS := "NULL"
+			if !mark {
+				durationMS = strconv.FormatInt(roundUpMilliseconds(time.Since(started)), 10)
+			}
+			record = "INSERT INTO " + s.table + " (" + historyColumns + ") VALUES (" + literal(migration.ID) + ", " + literal(formatAppliedAt(time.Now())) + ", " + literal(migration.Checksum()) + ", " + durationMS + ")"
 		}
 		if _, err := exec.ExecContext(ctx, record); err != nil {
 			return fmt.Errorf("migrasql: %s %s: update history table: %w", direction, migration.ID, err)

@@ -1,0 +1,248 @@
+# Copyright 2026 Chris Molozian, and migrasql Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+name: 'CI'
+
+on:
+    pull_request:
+    push:
+        branches:
+        - 'main'
+
+permissions:
+    contents: 'read'
+
+# A push to a pull request cancels its runs in progress. Every push to main
+# runs to the end, in a group of its own.
+concurrency:
+    group: "${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}"
+    cancel-in-progress: "${{ github.event_name == 'pull_request' }}"
+
+jobs:
+    migrasql:
+        name: 'migrasql (Go ${{ matrix.go }})'
+        runs-on: 'ubuntu-latest'
+        timeout-minutes: 20
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                -   go: 'go.mod'
+                    go-version-file: 'go.mod'
+                -   go: 'stable'
+                    go-version: 'stable'
+        steps:
+        -   uses: 'actions/checkout@v7'
+        -   uses: 'actions/setup-go@v7'
+            with:
+                cache-dependency-path: '**/go.sum'
+                go-version: '${{ matrix.go-version }}'
+                go-version-file: '${{ matrix.go-version-file }}'
+        -   name: 'Unit tests'
+            run: 'go test -race -timeout 5m ./...'
+
+    migrasql-os:
+        name: 'migrasql (${{ matrix.os }}, Go ${{ matrix.go }})'
+        runs-on: '${{ matrix.os }}'
+        timeout-minutes: 30
+        defaults:
+            run:
+                shell: 'bash'
+        strategy:
+            fail-fast: false
+            matrix:
+                os:
+                - 'macos-latest'
+                - 'windows-latest'
+                go:
+                - 'go.mod'
+                - 'stable'
+                include:
+                -   go: 'go.mod'
+                    go-version-file: 'go.mod'
+                -   go: 'stable'
+                    go-version: 'stable'
+        steps:
+        -   uses: 'actions/checkout@v7'
+        -   uses: 'actions/setup-go@v7'
+            with:
+                cache-dependency-path: '**/go.sum'
+                go-version: '${{ matrix.go-version }}'
+                go-version-file: '${{ matrix.go-version-file }}'
+        # On Windows the race detector needs cgo and a C toolchain the
+        # runner image doesn't promise; Linux and macOS run it.
+        -   name: 'Unit tests'
+            run: "go test ${{ runner.os != 'Windows' && '-race' || '' }} -timeout 5m ./..."
+        # The tests module needs a newer Go than the library's go.mod, which
+        # setup-go's GOTOOLCHAIN=local would refuse to download.
+        -   name: 'Mocked and SQLite tests'
+            run: "go test ${{ runner.os != 'Windows' && '-race' || '' }} -timeout 5m ./..."
+            working-directory: 'tests'
+            env:
+                GOTOOLCHAIN: 'auto'
+
+    databases:
+        name: 'databases (PostgreSQL, MySQL, MariaDB)'
+        runs-on: 'ubuntu-latest'
+        timeout-minutes: 20
+        services:
+            postgres:
+                image: 'postgres:17'
+                env:
+                    POSTGRES_PASSWORD: 'postgres'
+                ports:
+                - '5432:5432'
+                options: >-
+                    --health-cmd "pg_isready -U postgres"
+                    --health-interval 5s
+                    --health-timeout 5s
+                    --health-retries 10
+            mysql:
+                image: 'mysql:8.4'
+                env:
+                    MYSQL_ROOT_PASSWORD: 'mysql'
+                ports:
+                - '3306:3306'
+                options: >-
+                    --health-cmd "mysqladmin ping -h 127.0.0.1 -pmysql"
+                    --health-interval 5s
+                    --health-timeout 5s
+                    --health-retries 20
+            mariadb:
+                image: 'mariadb:11'
+                env:
+                    MARIADB_ROOT_PASSWORD: 'mariadb'
+                ports:
+                - '3307:3306'
+                options: >-
+                    --health-cmd "healthcheck.sh --connect --innodb_initialized"
+                    --health-interval 5s
+                    --health-timeout 5s
+                    --health-retries 20
+        steps:
+        -   uses: 'actions/checkout@v7'
+        -   uses: 'actions/setup-go@v7'
+            with:
+                cache-dependency-path: '**/go.sum'
+                go-version: 'stable'
+        -   name: 'Mocked, PostgreSQL, MySQL and SQLite tests'
+            run: 'go test -race -timeout 5m ./...'
+            working-directory: 'tests'
+            env:
+                MIGRASQL_TEST_POSTGRES_URL: 'postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable'
+                MIGRASQL_TEST_MYSQL_DSN: 'root:mysql@tcp(127.0.0.1:3306)/'
+        -   name: 'Mocked, MariaDB and SQLite tests'
+            run: 'go test -race -timeout 5m ./...'
+            working-directory: 'tests'
+            env:
+                MIGRASQL_TEST_MYSQL_DSN: 'root:mariadb@tcp(127.0.0.1:3307)/'
+
+    fuzz:
+        name: 'fuzz (FuzzParse, Go ${{ matrix.go }})'
+        runs-on: 'ubuntu-latest'
+        timeout-minutes: 15
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                -   go: 'go.mod'
+                    go-version-file: 'go.mod'
+                -   go: 'stable'
+                    go-version: 'stable'
+        steps:
+        -   uses: 'actions/checkout@v7'
+        -   uses: 'actions/setup-go@v7'
+            with:
+                cache-dependency-path: '**/go.sum'
+                go-version: '${{ matrix.go-version }}'
+                go-version-file: '${{ matrix.go-version-file }}'
+        -   name: 'Fuzz for 2m'
+            env:
+                FUZZ_TARGET: 'FuzzParse'
+            run: |
+                if ! go test -list "^$FUZZ_TARGET\$" . | grep -x "$FUZZ_TARGET" > /dev/null; then
+                    echo "::error::fuzz target $FUZZ_TARGET not found in $PWD"
+                    exit 1
+                fi
+                go test -run '^$' -fuzz "^$FUZZ_TARGET\$" -fuzztime 2m .
+            working-directory: 'internal/parse'
+        -   name: 'Upload failing inputs'
+            if: 'failure()'
+            uses: 'actions/upload-artifact@v7'
+            with:
+                if-no-files-found: 'ignore'
+                name: 'fuzz-FuzzParse-${{ matrix.go }}'
+                path: 'internal/parse/testdata/fuzz'
+
+    govulncheck:
+        name: 'govulncheck'
+        runs-on: 'ubuntu-latest'
+        timeout-minutes: 10
+        steps:
+        -   uses: 'actions/checkout@v7'
+        -   uses: 'actions/setup-go@v7'
+            with:
+                cache-dependency-path: '**/go.sum'
+                go-version: 'stable'
+        -   name: 'Library'
+            run: 'go tool -modfile=tests/go.mod govulncheck ./...'
+        -   name: 'Tests module'
+            run: 'go test -c -o "$RUNNER_TEMP/tests.test" . && go tool govulncheck -mode binary "$RUNNER_TEMP/tests.test"'
+            working-directory: 'tests'
+        -   name: 'Command'
+            run: 'go tool -modfile=../../tests/go.mod govulncheck ./...'
+            working-directory: 'cmd/migrasql'
+
+    staticcheck:
+        name: 'go build, go vet, staticcheck (${{ matrix.module }})'
+        runs-on: 'ubuntu-latest'
+        timeout-minutes: 15
+        strategy:
+            fail-fast: false
+            matrix:
+                module:
+                - '.'
+                - 'tests'
+                - 'cmd/migrasql'
+        steps:
+        -   uses: 'actions/checkout@v7'
+        -   uses: 'actions/setup-go@v7'
+            with:
+                cache-dependency-path: '**/go.sum'
+                go-version: 'stable'
+        -   name: 'Run go build'
+            run: 'go build ./...'
+            working-directory: '${{ matrix.module }}'
+        -   name: 'Run go vet'
+            run: 'go vet ./...'
+            working-directory: '${{ matrix.module }}'
+        -   name: 'Run staticcheck'
+            run: 'go tool -modfile="$GITHUB_WORKSPACE/tests/go.mod" staticcheck ./...'
+            working-directory: '${{ matrix.module }}'
+
+    drift:
+        name: 'drift (gofmt, go mod tidy)'
+        runs-on: 'ubuntu-latest'
+        timeout-minutes: 15
+        steps:
+        -   uses: 'actions/checkout@v7'
+        -   uses: 'actions/setup-go@v7'
+            with:
+                cache-dependency-path: '**/go.sum'
+                go-version: 'stable'
+        -   name: 'Check formatting'
+            run: |
+                unformatted="$(gofmt -l .)"
+                if [ -n "$unformatted" ]; then
+                    echo "Run gofmt -w on:"
+                    echo "$unformatted"
+                    exit 1
+                fi
+        -   name: 'Check go.mod and go.sum (library)'
+            run: 'go mod tidy -diff'
+        -   name: 'Check go.mod and go.sum (tests)'
+            run: 'go mod tidy -diff'
+            working-directory: 'tests'
+        -   name: 'Check go.mod and go.sum (command)'
+            run: 'go mod tidy -diff'
+            working-directory: 'cmd/migrasql'

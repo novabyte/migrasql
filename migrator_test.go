@@ -129,10 +129,34 @@ func TestMigratorPlan(t *testing.T) {
 			direction:    Up,
 			wantIDs:      []string{"0002_b", "0003_c"},
 		}, {
+			name:      "up with all",
+			applied:   []string{"0001_a"},
+			direction: Up,
+			opts:      ExecOptions{All: true},
+			wantIDs:   []string{"0002_b", "0003_c"},
+		}, {
+			name:      "down by default rolls back the last applied",
+			applied:   []string{"0001_a", "0002_b", "0003_c"},
+			direction: Down,
+			wantIDs:   []string{"0003_c"},
+		}, {
 			name:      "down everything",
 			applied:   []string{"0001_a", "0002_b", "0003_c"},
 			direction: Down,
+			opts:      ExecOptions{All: true},
 			wantIDs:   []string{"0003_c", "0002_b", "0001_a"},
+		}, {
+			name:      "all with max",
+			applied:   []string{"0001_a", "0002_b"},
+			direction: Down,
+			opts:      ExecOptions{All: true, Max: 1},
+			wantErr:   "All cannot be combined with Max or Target",
+		}, {
+			name:      "all with target",
+			applied:   []string{"0001_a", "0002_b"},
+			direction: Up,
+			opts:      ExecOptions{All: true, Target: "0002_b"},
+			wantErr:   "All cannot be combined with Max or Target",
 		}, {
 			name:      "down in the order applied",
 			applied:   []string{"0001_a", "0003_c", "0002_b"},
@@ -149,6 +173,7 @@ func TestMigratorPlan(t *testing.T) {
 			name:      "down everything with a pending migration between applied ones",
 			applied:   []string{"0001_a", "0003_c"},
 			direction: Down,
+			opts:      ExecOptions{All: true},
 			wantIDs:   []string{"0003_c", "0001_a"},
 		}, {
 			name:      "down to a target before a pending migration",
@@ -227,6 +252,7 @@ func TestMigratorPlan(t *testing.T) {
 			withoutDown: "0002_b",
 			allowNoDown: true,
 			direction:   Down,
+			opts:        ExecOptions{All: true},
 			wantIDs:     []string{"0002_b", "0001_a"},
 		}, {
 			name:        "down stops before migration without down statements",
@@ -241,6 +267,7 @@ func TestMigratorPlan(t *testing.T) {
 			withoutDown: "0002_b",
 			mark:        true,
 			direction:   Down,
+			opts:        ExecOptions{All: true},
 			wantIDs:     []string{"0002_b", "0001_a"},
 		}, {
 			name:      "changed migration only warns by default",
@@ -260,7 +287,7 @@ func TestMigratorPlan(t *testing.T) {
 			changed:       []string{"0001_a"},
 			rejectChanged: true,
 			direction:     Up,
-			wantErr:       `applied migration "0001_a" was changed after being applied, its Up statements`,
+			wantErr:       `applied migration "0001_a" was changed after being applied, its Up section`,
 			wantIs:        ErrChanged,
 		}, {
 			name:          "up with nothing pending and changed migration rejected",
@@ -285,7 +312,7 @@ func TestMigratorPlan(t *testing.T) {
 			changed:       []string{"0002_b", "0001_a"},
 			rejectChanged: true,
 			direction:     Up,
-			wantErr:       `applied migrations "0001_a", "0002_b" were changed after being applied, their Up statements`,
+			wantErr:       `applied migrations "0001_a", "0002_b" were changed after being applied, their Up sections`,
 			wantIs:        ErrChanged,
 		}, {
 			name:          "mark ignores reject changed",
@@ -349,13 +376,13 @@ func TestMigratorPlan(t *testing.T) {
 
 func TestSessionStatuses(t *testing.T) {
 	s := testSession(t, "0000_gone", "0001_a", "0002_b")
-	s.applied["0000_gone"] = appliedRecord{at: testNow, checksum: "gone"}
-	s.applied["0001_a"] = appliedRecord{at: testNow.Add(time.Minute), checksum: s.migrations[0].Checksum()}
+	s.applied["0000_gone"] = appliedRecord{at: testNow, checksum: "gone", duration: time.Second}
+	s.applied["0001_a"] = appliedRecord{at: testNow.Add(time.Minute), checksum: s.migrations[0].Checksum(), duration: 3 * time.Millisecond}
 	s.applied["0002_b"] = appliedRecord{at: testNow.Add(2 * time.Minute), checksum: s.migrations[0].Checksum()}
 	got := s.statuses()
 	want := []MigrationStatus{
-		{ID: "0000_gone", State: Missing, AppliedAt: testNow, Checksum: "gone"},
-		{ID: "0001_a", State: Applied, AppliedAt: testNow.Add(time.Minute), Checksum: s.migrations[0].Checksum()},
+		{ID: "0000_gone", State: Missing, AppliedAt: testNow, Checksum: "gone", Duration: time.Second},
+		{ID: "0001_a", State: Applied, AppliedAt: testNow.Add(time.Minute), Checksum: s.migrations[0].Checksum(), Duration: 3 * time.Millisecond},
 		{ID: "0002_b", State: Applied, AppliedAt: testNow.Add(2 * time.Minute), Checksum: s.migrations[0].Checksum(), Changed: true},
 		{ID: "0003_c", State: Pending},
 	}
@@ -364,8 +391,8 @@ func TestSessionStatuses(t *testing.T) {
 	}
 	for i, w := range want {
 		g := got[i]
-		if g.ID != w.ID || g.State != w.State || !g.AppliedAt.Equal(w.AppliedAt) || g.Checksum != w.Checksum || g.Changed != w.Changed {
-			t.Errorf("statuses()[%d] = {%s %s %v %q %t}, want {%s %s %v %q %t}", i, g.ID, g.State, g.AppliedAt, g.Checksum, g.Changed, w.ID, w.State, w.AppliedAt, w.Checksum, w.Changed)
+		if g.ID != w.ID || g.State != w.State || !g.AppliedAt.Equal(w.AppliedAt) || g.Checksum != w.Checksum || g.Changed != w.Changed || g.Duration != w.Duration {
+			t.Errorf("statuses()[%d] = {%s %s %v %q %t %v}, want {%s %s %v %q %t %v}", i, g.ID, g.State, g.AppliedAt, g.Checksum, g.Changed, g.Duration, w.ID, w.State, w.AppliedAt, w.Checksum, w.Changed, w.Duration)
 		}
 		if (g.Migration == nil) != (w.State == Missing) {
 			t.Errorf("statuses()[%d].Migration = %v, want nil only when missing", i, g.Migration)
@@ -404,13 +431,30 @@ func TestMigrationChecksum(t *testing.T) {
 		t.Error("Checksum() depends on DownStatements, want only UpStatements")
 	}
 
+	// A migration read from a file hashes the text of its Up section, here
+	// "CREATE TABLE a (id int);\nINSERT INTO a VALUES ('x;y');".
+	const fixedFile = "e82bf60e19c8d3f2f1d5498c64b8567a4046d6e216e887c3d7aee50cdcccb726"
+	const base = "CREATE TABLE a (id int);\nINSERT INTO a VALUES ('x;y');\n"
 	files := []struct {
 		name  string
 		input string
 		same  bool
 	}{
-		{name: "file", input: "-- +migrate Up\nCREATE TABLE a (id int);\nINSERT INTO a VALUES ('x;y');\n", same: true},
-		{name: "comments and whitespace outside strings", input: "-- +migrate Up\n-- Create a.\nCREATE  TABLE a\n\t(id int); /* seed it */\nINSERT INTO a   VALUES ('x;y'); -- done\n", same: true},
+		{name: "file", input: "-- +migrate Up\n" + base, same: true},
+		{name: "CRLF line endings", input: "-- +migrate Up\r\nCREATE TABLE a (id int);\r\nINSERT INTO a VALUES ('x;y');\r\n", same: true},
+		{name: "CR line endings", input: "-- +migrate Up\rCREATE TABLE a (id int);\rINSERT INTO a VALUES ('x;y');\r", same: true},
+		{name: "spaces and tabs at line ends", input: "-- +migrate Up \t\nCREATE TABLE a (id int); \nINSERT INTO a VALUES ('x;y');\t\n", same: true},
+		{name: "blank lines around the section", input: "-- +migrate Up\n\n\n" + base + "\n\n", same: true},
+		{name: "Down section added", input: "-- +migrate Up\n" + base + "\n-- +migrate Down\nDROP TABLE a;\n", same: true},
+		{name: "Down section first", input: "-- +migrate Down\nDROP TABLE a;\n\n-- +migrate Up\n" + base, same: true},
+		{name: "comments before the directive and its option", input: "-- Creates a.\n-- +migrate Up notransaction\n" + base, same: true},
+		{name: "block comment directive", input: "/* +migrate Up */\n" + base, same: true},
+		{name: "byte order mark", input: "\ufeff-- +migrate Up\n" + base, same: true},
+		{name: "comment added", input: "-- +migrate Up\n-- Create a.\n" + base},
+		{name: "comment at a line end", input: "-- +migrate Up\nCREATE TABLE a (id int); -- a\nINSERT INTO a VALUES ('x;y');\n"},
+		{name: "indented", input: "-- +migrate Up\n\tCREATE TABLE a (id int);\nINSERT INTO a VALUES ('x;y');\n"},
+		{name: "whitespace inside a line", input: "-- +migrate Up\nCREATE  TABLE a (id int);\nINSERT INTO a VALUES ('x;y');\n"},
+		{name: "lines joined", input: "-- +migrate Up\nCREATE TABLE a (id int); INSERT INTO a VALUES ('x;y');\n"},
 		{name: "whitespace inside a string", input: "-- +migrate Up\nCREATE TABLE a (id int);\nINSERT INTO a VALUES ('x; y');\n"},
 	}
 	for _, tt := range files {
@@ -419,8 +463,32 @@ func TestMigrationChecksum(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parseMigration() error = %v", err)
 			}
-			if got := migration.Checksum(); (got == fixed) != tt.same {
-				t.Errorf("Checksum() of %q = %s, want it the same as %s = %t", migration.UpStatements, got, fixed, tt.same)
+			if got := migration.Checksum(); (got == fixedFile) != tt.same {
+				t.Errorf("Checksum() of %q = %s, want it the same as %s = %t", tt.input, got, fixedFile, tt.same)
+			}
+		})
+	}
+}
+
+func TestAppliedRecordChanged(t *testing.T) {
+	migration := &Migration{UpStatements: []string{"SELECT 1"}}
+	other := (&Migration{UpStatements: []string{"SELECT 2"}}).Checksum()
+	cases := []struct {
+		name     string
+		checksum string
+		want     bool
+	}{
+		{name: "same checksum", checksum: migration.Checksum()},
+		{name: "different checksum", checksum: other, want: true},
+		{name: "no checksum", checksum: ""},
+		{name: "another format", checksum: "sha512:" + other},
+		{name: "upper case hex", checksum: strings.ToUpper(other)},
+		{name: "too short", checksum: other[:63]},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := (appliedRecord{checksum: tt.checksum}).changed(migration); got != tt.want {
+				t.Errorf("changed() = %t, want %t", got, tt.want)
 			}
 		})
 	}
