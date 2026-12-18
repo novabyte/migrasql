@@ -17,6 +17,7 @@ package tests
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"regexp"
@@ -30,8 +31,9 @@ import (
 )
 
 const (
-	pgLock   = "SELECT pg_advisory_lock($1)"
-	pgUnlock = "SELECT pg_advisory_unlock($1)"
+	pgCurrentSchema = "SELECT current_schema()"
+	pgLock          = "SELECT pg_advisory_lock($1)"
+	pgUnlock        = "SELECT pg_advisory_unlock($1)"
 
 	createHistory = "CREATE TABLE IF NOT EXISTS migrasql_migrations (id VARCHAR(191) NOT NULL PRIMARY KEY, applied_at VARCHAR(32) NOT NULL, checksum VARCHAR(64))"
 	probeHistory  = "SELECT id, applied_at, checksum FROM migrasql_migrations WHERE 1 = 0"
@@ -161,8 +163,15 @@ func finish(t *testing.T, db *sql.DB, mock pgxmock.PgxConnIface, discarded bool)
 	}
 }
 
+// expectPostgresLock expects PostgresLock with no Schema, which keys the lock
+// by current_schema() and the table.
 func expectPostgresLock(mock pgxmock.PgxConnIface) {
-	mock.ExpectExec(pgLock).WithArgs(int64Arg{}).WillReturnResult(noRows)
+	expectCurrentSchema(mock)
+	mock.ExpectExec(pgLock).WithArgs(postgresLockKey("public", migrasql.DefaultTable)).WillReturnResult(noRows)
+}
+
+func expectCurrentSchema(mock pgxmock.PgxConnIface) {
+	mock.ExpectQuery(pgCurrentSchema).WillReturnRows(pgxmock.NewRows([]string{"current_schema"}).AddRow("public"))
 }
 
 func expectPostgresUnlock(mock pgxmock.PgxConnIface) {
@@ -292,6 +301,7 @@ func TestStatusRejectsUnknownAppliedAt(t *testing.T) {
 func TestExecFailure(t *testing.T) {
 	cases := []struct {
 		name       string
+		lock       migrasql.LockFunc // nil means PostgresLock
 		migrations []*migrasql.Migration
 		expect     func(pgxmock.PgxConnIface)
 		wantErr    []string
@@ -400,10 +410,29 @@ func TestExecFailure(t *testing.T) {
 		}, {
 			name: "lock",
 			expect: func(mock pgxmock.PgxConnIface) {
+				expectCurrentSchema(mock)
 				mock.ExpectExec(pgLock).WithArgs(int64Arg{}).WillReturnError(errForced)
 				mock.ExpectClose()
 			},
 			wantErr:   []string{"migrasql: lock:"},
+			discarded: true,
+		}, {
+			name: "current schema for the lock",
+			expect: func(mock pgxmock.PgxConnIface) {
+				mock.ExpectQuery(pgCurrentSchema).WillReturnError(errForced)
+				mock.ExpectClose()
+			},
+			wantErr:   []string{"migrasql: lock: forced failure"},
+			discarded: true,
+		}, {
+			name: "lock without an unlock function",
+			lock: func(context.Context, *sql.Conn, string, string) (func(context.Context) error, error) {
+				return nil, nil
+			},
+			expect: func(mock pgxmock.PgxConnIface) {
+				mock.ExpectClose()
+			},
+			wantErr:   []string{"migrasql: lock: the LockFunc returned no unlock function"},
 			discarded: true,
 		}, {
 			name: "unlock",
@@ -431,7 +460,11 @@ func TestExecFailure(t *testing.T) {
 			db, mock := newMock(t)
 			tt.expect(mock)
 
-			done, err := migratorFor(db, migrasql.PostgresLock, tt.migrations).Exec(t.Context(), migrasql.Up, migrasql.ExecOptions{})
+			lock := tt.lock
+			if lock == nil {
+				lock = migrasql.PostgresLock
+			}
+			done, err := migratorFor(db, lock, tt.migrations).Exec(t.Context(), migrasql.Up, migrasql.ExecOptions{})
 			if err == nil {
 				t.Fatal("Exec() error = nil, want error")
 			}
@@ -465,6 +498,47 @@ func TestUnlocksAfterCancel(t *testing.T) {
 	if strings.Contains(err.Error(), "unlock") {
 		t.Errorf("Exec() error = %q, want the unlock to succeed", err)
 	}
+	finish(t, db, mock, false)
+}
+
+// TestUnlockOnClosedConnection checks that an unlock which finds the
+// connection closed is not an error. Drivers such as pgx close the connection
+// when a context ends during a query, which ends the session and its lock.
+func TestUnlockOnClosedConnection(t *testing.T) {
+	db, mock := newMock(t)
+	expectPostgresLock(mock)
+	mock.ExpectQuery(probeHistory).WillReturnError(errNoTable)
+	mock.ExpectQuery(pgUnlock).WithArgs(int64Arg{}).WillReturnError(driver.ErrBadConn)
+	mock.ExpectClose()
+
+	if _, err := migratorFor(db, migrasql.PostgresLock, testMigrations()).Status(t.Context()); err != nil {
+		t.Errorf("Status() error = %v, want the closed connection ignored", err)
+	}
+	finish(t, db, mock, true)
+}
+
+// TestUnlocksWhenOnEventPanics checks that a panic in OnEvent while the lock
+// is held still releases it, so a program which recovers doesn't get back a
+// pooled connection which holds the lock.
+func TestUnlocksWhenOnEventPanics(t *testing.T) {
+	db, mock := newMock(t)
+	expectPostgresLock(mock)
+	expectPostgresUnlock(mock)
+
+	migrator := migratorFor(db, migrasql.PostgresLock, testMigrations())
+	migrator.OnEvent = func(event migrasql.Event) {
+		if event.Kind == migrasql.EventLocked {
+			panic("handler failed")
+		}
+	}
+	func() {
+		defer func() {
+			if got := recover(); got != "handler failed" {
+				t.Errorf("recover() = %v, want the handler's panic", got)
+			}
+		}()
+		_, _ = migrator.Status(t.Context())
+	}()
 	finish(t, db, mock, false)
 }
 
@@ -677,7 +751,7 @@ func TestAutoLock(t *testing.T) {
 
 func TestTableAndSchema(t *testing.T) {
 	db, mock := newMock(t)
-	expectPostgresLock(mock)
+	mock.ExpectExec(pgLock).WithArgs(postgresLockKey("app", "history")).WillReturnResult(noRows)
 	mock.ExpectExec("CREATE TABLE IF NOT EXISTS app.history (id VARCHAR(191) NOT NULL PRIMARY KEY, applied_at VARCHAR(32) NOT NULL, checksum VARCHAR(64))").WillReturnResult(noRows)
 	mock.ExpectQuery("SELECT id, applied_at, checksum FROM app.history").WillReturnRows(pgxmock.NewRows(historyCol))
 	mock.ExpectBegin()
@@ -857,6 +931,7 @@ func describeEvent(event migrasql.Event) string {
 func TestLockEvents(t *testing.T) {
 	t.Run("status waits for the lock", func(t *testing.T) {
 		db, mock := newMock(t)
+		expectCurrentSchema(mock)
 		mock.ExpectExec(pgLock).WithArgs(int64Arg{}).WillReturnResult(noRows).WillDelayFor(30 * time.Millisecond)
 		mock.ExpectQuery(probeHistory).WillReturnError(errNoTable)
 		expectPostgresUnlock(mock)

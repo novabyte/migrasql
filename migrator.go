@@ -447,19 +447,27 @@ func (m *Migrator) session(ctx context.Context, create bool, fn func(*session) e
 		m.report(Event{Kind: EventLockWaiting})
 		waitStart := time.Now()
 		unlock, lockErr := m.Lock(ctx, conn, m.Schema, tableName)
+		if lockErr == nil && unlock == nil {
+			lockErr = errors.New("the LockFunc returned no unlock function")
+		}
 		if lockErr != nil {
 			discard(conn)
 			return fmt.Errorf("migrasql: lock: %w", lockErr)
 		}
-		m.report(Event{Kind: EventLocked, Duration: time.Since(waitStart)})
+		// Deferred before EventLocked is reported, so the lock is released
+		// even if OnEvent panics.
 		defer func() {
 			unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unlockTimeout)
 			defer cancel()
-			if unlockErr := unlock(unlockCtx); unlockErr != nil && !errors.Is(unlockErr, sql.ErrConnDone) {
+			// ErrConnDone and ErrBadConn mean database/sql has already
+			// closed the connection, for example because the driver closed
+			// it when ctx ended, which ends the session and its lock.
+			if unlockErr := unlock(unlockCtx); unlockErr != nil && !errors.Is(unlockErr, sql.ErrConnDone) && !errors.Is(unlockErr, driver.ErrBadConn) {
 				discard(conn)
 				err = errors.Join(err, fmt.Errorf("migrasql: unlock: %w", unlockErr))
 			}
 		}()
+		m.report(Event{Kind: EventLocked, Duration: time.Since(waitStart)})
 	}
 
 	exists := true

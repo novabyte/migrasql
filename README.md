@@ -345,6 +345,7 @@ To make a changed migration an error instead, pass `-reject-changed` (`Migrator.
 - PostgreSQL uses a session-level advisory lock, and MySQL uses `GET_LOCK`.
 - SQLite has no lock that lasts across transactions, so don't run two migrators against one SQLite database at the same time.
 - In Go, set `Migrator.Lock` to `PostgresLock` or `MySQLLock`, or to `AutoLock` if the program can't know its database in advance. `AutoLock` runs `SELECT version()` first to choose, which costs one query per call.
+- The lock belongs to the history table, so migrators with a different `-table` or `-schema` don't wait for each other. Without `-schema`, it uses the current schema on PostgreSQL and the current database on MySQL.
 
 **Failures.** A failed migration is rolled back with its history change, and `Exec` stops there.
 - Migrations which ran before it stay applied.

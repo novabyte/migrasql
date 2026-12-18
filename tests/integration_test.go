@@ -16,9 +16,11 @@ package tests
 
 import (
 	"cmp"
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"hash/fnv"
 	"net/url"
 	"os"
@@ -532,6 +534,40 @@ func TestIntegrationConcurrentMigrators(t *testing.T) {
 	})
 }
 
+// TestIntegrationCancelWithLock cancels a migration while it runs with the
+// lock held. The drivers close the connection when the context ends, so the
+// unlock finds it closed, which must not be reported as an error, and the
+// database releases the lock, so another Migrator can take it.
+func TestIntegrationCancelWithLock(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, e engine) {
+		if e.lock == nil {
+			t.Skip("no lock for this database")
+		}
+		db, _ := e.open(t)
+		source := &migrasql.MemoryMigrationSource{Migrations: []*migrasql.Migration{
+			{ID: "001_slow", UpStatements: []string{strings.Replace(e.sleep, "0.25", "2", 1)}},
+		}}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		m := &migrasql.Migrator{DB: db, Lock: e.lock, Source: source, OnEvent: func(event migrasql.Event) {
+			if event.Kind == migrasql.EventStarted {
+				time.AfterFunc(200*time.Millisecond, cancel)
+			}
+		}}
+		_, err := m.Exec(ctx, migrasql.Up, migrasql.ExecOptions{})
+		if !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "unlock") {
+			t.Fatalf("Exec() error = %v, want only the cancellation", err)
+		}
+
+		waitCtx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+		defer stop()
+		other := &migrasql.Migrator{DB: db, Lock: e.lock, Source: source}
+		if got, err := other.Status(waitCtx); err != nil || len(got) != 1 || got[0].State != migrasql.Pending {
+			t.Errorf("Status() after the cancellation = %v, %v, want 001_slow pending", got, err)
+		}
+	})
+}
+
 func TestIntegrationAutoLock(t *testing.T) {
 	forEachEngine(t, func(t *testing.T, e engine) {
 		db, _ := e.open(t)
@@ -544,7 +580,12 @@ func TestIntegrationAutoLock(t *testing.T) {
 		// On PostgreSQL, count migrasql's advisory lock from another
 		// connection while the first migration runs, to see AutoLock chose
 		// one. Other clients of a shared server can hold advisory locks too.
-		key := postgresLockKey(m.Schema, cmp.Or(m.Table, migrasql.DefaultTable))
+		// With no Schema the lock is keyed by current_schema().
+		schema := m.Schema
+		if e.name == "postgres" {
+			schema = queryString(t, db, "SELECT current_schema()")
+		}
+		key := postgresLockKey(schema, cmp.Or(m.Table, migrasql.DefaultTable))
 		advisoryLocks := ""
 		m.OnEvent = func(event migrasql.Event) {
 			if e.name == "postgres" && event.Kind == migrasql.EventStarted && advisoryLocks == "" {
