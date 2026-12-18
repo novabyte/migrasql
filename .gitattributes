@@ -1,0 +1,3 @@
+# Check out text files with LF line endings on every platform, so that test
+# fixtures, such as function bodies in .sql files, match on Windows too.
+* text=auto eol=lf
