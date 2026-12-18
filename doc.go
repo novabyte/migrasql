@@ -78,6 +78,10 @@
 // the earlier statements before the migration is recorded, so a failure
 // after it leaves them applied. ROLLBACK TO a savepoint is allowed. To run
 // statements in transactions of your own, mark the section notransaction.
+// Such a section must end each transaction it begins, since the migration is
+// recorded after it, on the same connection, and an open transaction would
+// be rolled back with the record. It can't end a transaction it didn't begin
+// either.
 //
 // # Sources
 //
@@ -244,10 +248,13 @@
 // The migrations after the Target stay pending, and Exec applies them as
 // usual. Mark with Down removes records without rolling anything back: the
 // most recent one, or more with Max, Target or All. A project moving from
-// sql-migrate keeps its files, except for any COMMIT and BEGIN statements
-// with which a file ends sql-migrate's transaction early: it removes them,
-// and marks the section notransaction instead. It adopts its database the
-// same way, with the last migration in sql-migrate's history as the Target.
+// sql-migrate keeps its files, except where a file ends sql-migrate's
+// transaction early with COMMIT and BEGIN. Such a section needs
+// notransaction. If it did so to run a statement which can't run in a
+// transaction, remove the COMMIT and BEGIN. If it did so to run the rest in a
+// second transaction, keep the BEGIN, and move the COMMIT to the end of the
+// section. It adopts its database the same way, with the last migration in
+// sql-migrate's history as the Target.
 //
 // # Locking
 //

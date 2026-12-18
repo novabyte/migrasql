@@ -52,11 +52,23 @@ warning: 002_detach.sql down statement 1 on line 4: ALTER TABLE ... DETACH PARTI
 		t.Errorf("validate of an invalid migration = %d %q, want an error naming it", got.code, got.stderr)
 	}
 
+	// Every invalid file is reported, each on a line of its own.
+	twoBroken := &migrasql.FSMigrationSource{FileSystem: fstest.MapFS{
+		"001_x.sql": {Data: []byte("CREATE TABLE t (id int);")},
+		"002_y.sql": {Data: []byte("-- +migrate Up notransaction\nALTER TABLE t ADD COLUMN a int;\nCOMMIT;\nBEGIN;\nUPDATE t SET a = 1;\n")},
+	}}
+	got = run(t, Options{Migrator: &migrasql.Migrator{Source: twoBroken}}, nil, "validate")
+	wantStderr := "migrasql validate: 001_x.sql: statement on line 1 is before any \"+migrate Up\" or \"+migrate Down\" directive\n" +
+		"002_y.sql: COMMIT on line 3 has no transaction to end, the \"+migrate Up\" section runs without one; remove it, or add BEGIN where the transaction should start\n"
+	if got.code != ExitError || got.stderr != wantStderr {
+		t.Errorf("validate of two invalid migrations = %d, stderr\n%s\nwant\n%s", got.code, got.stderr, wantStderr)
+	}
+
 	// One warning, counted in the singular, whose SQL is cut before the
 	// two-byte character which spans the 60-byte limit.
 	single := &migrasql.FSMigrationSource{FileSystem: fstest.MapFS{"001_x.sql": {Data: []byte("-- +migrate Up\nCREATE INDEX CONCURRENTLY i ON t (a) WHERE b = 'xééééééééé';\n")}}}
 	got = run(t, Options{Migrator: &migrasql.Migrator{Source: single}}, nil, "validate")
-	wantStderr := `warning: 001_x.sql up statement 1 on line 2: CREATE INDEX CONCURRENTLY cannot run inside a transaction block on PostgreSQL, add notransaction to the "+migrate Up" directive: CREATE INDEX CONCURRENTLY i ON t (a) WHERE b = 'xééééé...` + "\n"
+	wantStderr = `warning: 001_x.sql up statement 1 on line 2: CREATE INDEX CONCURRENTLY cannot run inside a transaction block on PostgreSQL, add notransaction to the "+migrate Up" directive: CREATE INDEX CONCURRENTLY i ON t (a) WHERE b = 'xééééé...` + "\n"
 	if got.code != ExitOK || got.stdout != "1 migration is valid, with 1 warning\n" || got.stderr != wantStderr {
 		t.Errorf("validate = %d, stdout %q, stderr %q, want stdout %q, stderr %q", got.code, got.stdout, got.stderr, "1 migration is valid, with 1 warning\n", wantStderr)
 	}

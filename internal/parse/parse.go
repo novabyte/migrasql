@@ -312,41 +312,43 @@ func routineBody(tokens []Token) (int, bool) {
 }
 
 // TransactionControl reports whether tokens are a statement which begins or
-// ends a transaction, BEGIN, START TRANSACTION, COMMIT, END, ROLLBACK or
-// ABORT, and returns its first words in upper case. ROLLBACK TO a savepoint
-// stays in the transaction, COMMIT PREPARED and ROLLBACK PREPARED finish a
-// prepared transaction rather than the current one, and MariaDB's BEGIN NOT
-// ATOMIC starts a block, so they are not counted.
-func TransactionControl(tokens []Token) (string, bool) {
+// ends a transaction, and returns its first words in upper case. BEGIN and
+// START TRANSACTION begin one, and COMMIT, END, ROLLBACK and ABORT end one,
+// or end it and begin another with AND CHAIN. ROLLBACK TO a savepoint stays
+// in the transaction, COMMIT PREPARED and ROLLBACK PREPARED finish a prepared
+// transaction rather than the current one, and MariaDB's BEGIN NOT ATOMIC
+// starts a block, so they neither begin nor end one.
+func TransactionControl(tokens []Token) (word string, begins, ends bool) {
 	c := cursor{tokens: tokens}
 	t, ok := c.next()
 	if !ok || t.Type != Ident {
-		return "", false
+		return "", false, false
 	}
-	word := strings.ToUpper(t.Val)
+	word = strings.ToUpper(t.Val)
 	switch word {
 	case "BEGIN":
 		if c.word("NOT") && c.word("ATOMIC") {
-			return "", false
+			return "", false, false
 		}
-		return word, true
+		return word, true, false
 	case "START":
 		if c.word("TRANSACTION") {
-			return "START TRANSACTION", true
+			return "START TRANSACTION", true, false
 		}
-		return "", false
-	case "COMMIT", "ROLLBACK":
+		return "", false, false
+	case "COMMIT", "ROLLBACK", "END", "ABORT":
 		if !c.word("WORK") {
 			c.word("TRANSACTION")
 		}
 		if c.word("PREPARED") || (word == "ROLLBACK" && c.word("TO")) {
-			return "", false
+			return "", false, false
 		}
-		return word, true
-	case "END", "ABORT":
-		return word, true
+		if c.word("AND") && !c.word("NO") && c.word("CHAIN") {
+			return word + " AND CHAIN", true, true
+		}
+		return word, false, true
 	}
-	return "", false
+	return "", false, false
 }
 
 // cursor reads the tokens of a statement head, skipping comments and hints.

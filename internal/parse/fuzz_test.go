@@ -99,9 +99,9 @@ func FuzzParse(f *testing.F) {
 			}
 			// Whether a statement begins or ends a transaction doesn't
 			// depend on the comments and spacing which Body() changes.
-			word, ok := TransactionControl(stmt.Tokens)
-			if againWord, againOK := TransactionControl(again[0].Tokens); againWord != word || againOK != ok {
-				t.Fatalf("statement %d: TransactionControl() = %q, %t, but %q, %t for its body %q", i, word, ok, againWord, againOK, body)
+			word, begins, ends := TransactionControl(stmt.Tokens)
+			if againWord, againBegins, againEnds := TransactionControl(again[0].Tokens); againWord != word || againBegins != begins || againEnds != ends {
+				t.Fatalf("statement %d: TransactionControl() = %q, %t, %t, but %q, %t, %t for its body %q", i, word, begins, ends, againWord, againBegins, againEnds, body)
 			}
 		}
 	})

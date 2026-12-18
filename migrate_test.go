@@ -271,6 +271,27 @@ func TestParseMigration(t *testing.T) {
 			wantDown: []string{"SAVEPOINT s", "DROP TABLE t", "ROLLBACK TO SAVEPOINT s"},
 
 			wantNoTransactionUp: true,
+		}, {
+			name:    "notransaction up never ends its transaction",
+			input:   "-- +migrate Up notransaction\nALTER TABLE t ADD COLUMN a int;\nBEGIN;\nUPDATE t SET a = 1;\n-- +migrate Down\nALTER TABLE t DROP COLUMN a;\n",
+			wantErr: `BEGIN on line 3 begins a transaction which the "+migrate Up" section never ends, so it would be rolled back with the migration's record; add COMMIT after the section's last statement`,
+		}, {
+			name:    "notransaction down never ends its transaction",
+			input:   "-- +migrate Up\nCREATE TABLE t (id int);\n-- +migrate Down notransaction\nSTART TRANSACTION;\nDROP TABLE t;\n",
+			wantErr: `START TRANSACTION on line 4 begins a transaction which the "+migrate Down" section never ends, so it would be rolled back with the migration's record; add COMMIT after the section's last statement`,
+		}, {
+			name:    "sql-migrate split with notransaction added",
+			input:   "-- +migrate Up notransaction\nALTER TABLE t ADD COLUMN a int;\nCOMMIT;\nBEGIN;\nUPDATE t SET a = 1;\n",
+			wantErr: `COMMIT on line 3 has no transaction to end, the "+migrate Up" section runs without one; remove it, or add BEGIN where the transaction should start`,
+		}, {
+			name:    "chained transaction left open",
+			input:   "-- +migrate Up notransaction\nBEGIN;\nUPDATE t SET a = 1;\nCOMMIT AND CHAIN;\nUPDATE t SET a = 2;\n",
+			wantErr: `COMMIT AND CHAIN on line 4 begins a transaction which the "+migrate Up" section never ends, so it would be rolled back with the migration's record; add COMMIT after the section's last statement`,
+		}, {
+			name:                "notransaction transactions which end",
+			input:               "-- +migrate Up notransaction\nALTER TABLE t ADD COLUMN a int;\nBEGIN;\nUPDATE t SET a = 1;\nCOMMIT AND CHAIN;\nUPDATE t SET a = 2;\nCOMMIT;\nSTART TRANSACTION;\nUPDATE t SET a = 3;\nROLLBACK;\n",
+			wantUp:              []string{"ALTER TABLE t ADD COLUMN a int", "BEGIN", "UPDATE t SET a = 1", "COMMIT AND CHAIN", "UPDATE t SET a = 2", "COMMIT", "START TRANSACTION", "UPDATE t SET a = 3", "ROLLBACK"},
+			wantNoTransactionUp: true,
 		},
 	}
 
@@ -456,6 +477,19 @@ func TestFSMigrationSource(t *testing.T) {
 	source := &FSMigrationSource{FileSystem: fstest.MapFS{"1_a.sql": {Data: []byte(up)}}}
 	if got, err := source.Load(ctx); !errors.Is(err, context.Canceled) {
 		t.Errorf("Load() with a canceled context = %q, %v, want context.Canceled", migrationIDs(got), err)
+	}
+
+	// Every file which doesn't parse is reported, in ID order, one per line.
+	source = &FSMigrationSource{FileSystem: fstest.MapFS{
+		"1_a.sql":   {Data: []byte(up)},
+		"2_bad.sql": {Data: []byte("SELECT 1;\n")},
+		"3_b.sql":   {Data: []byte(up)},
+		"4_bad.sql": {Data: []byte("-- +migrate Up\nCOMMIT;\n")},
+	}}
+	want := "migrasql: 2_bad.sql: statement on line 1 is before any \"+migrate Up\" or \"+migrate Down\" directive\n" +
+		"migrasql: 4_bad.sql: COMMIT on line 2 begins or ends a transaction, but the section runs in one already; remove it, and if the section can't run in one transaction, add notransaction to its \"+migrate Up\" directive"
+	if got, err := source.Load(t.Context()); err == nil || err.Error() != want {
+		t.Errorf("Load() = %q, %v, want error\n%s", migrationIDs(got), err, want)
 	}
 }
 

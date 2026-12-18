@@ -9,8 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - **Breaking:** `cli`: the command line can no longer override settings the program provides. With the program's database, in `Options.Migrator.DB` or `Options.OpenDB`, there is no `-url`, `-url-env`, or `-driver`. When the `Migrator` sets `Table`, `Schema`, or `Lock`, there is no `-table`, `-schema`, or `-lock`. To keep a setting adjustable, leave it unset or add your own flag with `Options.Flags`.
-- **Breaking:** Migration files: `BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, and `ABORT` are errors in a section which runs in a transaction. They broke the migration's transaction, so a failure after them left earlier statements applied but not recorded. Remove them, and mark the section `notransaction` if it can't run in one transaction. This affects sql-migrate files which split a migration with `COMMIT; BEGIN;`.
+- **Breaking:** Migration files: `BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, and `ABORT` are errors in a section which runs in a transaction. They broke the migration's transaction, so a failure after them left earlier statements applied but not recorded. Remove them, and mark the section `notransaction` if it can't run in one transaction. A `notransaction` section must end each transaction it begins, and can't end one it didn't begin. This affects sql-migrate files which split a migration with `COMMIT; BEGIN;`; the package docs show how to rewrite them.
 - `cli`: with embedded migrations, `new` fails when its directory doesn't exist, instead of creating it.
+- Sources: `Load` reports every file which doesn't parse, one per line, instead of stopping at the first, so `validate` lists them all.
 - Error hints: `AutoLock` on CockroachDB says it has no session lock and suggests running without one. `Down` on a migration missing from the source also suggests running the release which has it.
 
 ### Added

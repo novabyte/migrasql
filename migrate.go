@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -174,7 +175,9 @@ type FSMigrationSource struct {
 }
 
 // Load reads and parses the ".sql" files in RootDir, and returns their
-// migrations sorted by ID. It stops with an error if ctx ends.
+// migrations sorted by ID. When files don't parse, the error reports each of
+// them, one per line, with the first problem in each. It stops with an error
+// if ctx ends.
 func (m *FSMigrationSource) Load(ctx context.Context) ([]*Migration, error) {
 	if m.FileSystem == nil {
 		return nil, fmt.Errorf("migrasql: FSMigrationSource has no FileSystem")
@@ -186,6 +189,7 @@ func (m *FSMigrationSource) Load(ctx context.Context) ([]*Migration, error) {
 	}
 
 	migrations := make([]*Migration, 0, len(entries))
+	var parseErrs []error
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
 			continue
@@ -201,9 +205,13 @@ func (m *FSMigrationSource) Load(ctx context.Context) ([]*Migration, error) {
 
 		migration, err := parseMigration(entry.Name(), string(data))
 		if err != nil {
-			return nil, err
+			parseErrs = append(parseErrs, err)
+			continue
 		}
 		migrations = append(migrations, migration)
+	}
+	if len(parseErrs) > 0 {
+		return nil, errors.Join(parseErrs...)
 	}
 
 	if err := sortMigrations(migrations); err != nil {
@@ -223,7 +231,8 @@ type DirMigrationSource struct {
 }
 
 // Load reads and parses the ".sql" files in Dir, and returns their
-// migrations sorted by ID. It stops with an error if ctx ends.
+// migrations sorted by ID, as FSMigrationSource does. It stops with an error
+// if ctx ends.
 func (m *DirMigrationSource) Load(ctx context.Context) ([]*Migration, error) {
 	if m.Dir == "" {
 		return nil, fmt.Errorf("migrasql: DirMigrationSource has no Dir")
@@ -256,9 +265,20 @@ func parseMigration(id, input string) (*Migration, error) {
 		current      *[]string
 		currentLines *[]int
 		section      parse.Directive // the directive of the current section
+		openWord     string          // the statement which began a transaction the section has open
+		openLine     int             // its line, or 0 when no transaction is open
 		upEnd        int             // the offset after the Up directive
 		downStart    int             // the offset of the Down directive
 	)
+	// A notransaction section must end the transactions it begins, because
+	// the Migrator records the migration after the section, on the same
+	// connection.
+	endSection := func() error {
+		if openLine > 0 {
+			return fmt.Errorf("migrasql: %s: %s on line %d begins a transaction which the \"+migrate %s\" section never ends, so it would be rolled back with the migration's record; add COMMIT after the section's last statement", id, openWord, openLine, section.Name)
+		}
+		return nil
+	}
 	directiveLines := make(map[string]int, 2)
 	for _, statement := range statements {
 		for _, comment := range statement.Comments {
@@ -271,6 +291,9 @@ func parseMigration(id, input string) (*Migration, error) {
 				return nil, fmt.Errorf("migrasql: %s: duplicate %q directive on line %d, first seen on line %d", id, directive.Name, comment.Line, line)
 			}
 			directiveLines[directive.Name] = comment.Line
+			if err := endSection(); err != nil {
+				return nil, err
+			}
 			section = directive
 			switch directive.Name {
 			case "Up":
@@ -295,14 +318,27 @@ func parseMigration(id, input string) (*Migration, error) {
 				return nil, fmt.Errorf("migrasql: %s: directive inside a statement on line %d, is the previous statement missing a ';'?", id, token.Line)
 			}
 		}
+		line := statement.Tokens[0].Line
 		if current == nil {
-			return nil, fmt.Errorf("migrasql: %s: statement on line %d is before any \"+migrate Up\" or \"+migrate Down\" directive", id, statement.Tokens[0].Line)
+			return nil, fmt.Errorf("migrasql: %s: statement on line %d is before any \"+migrate Up\" or \"+migrate Down\" directive", id, line)
 		}
-		if word, ok := parse.TransactionControl(statement.Tokens); ok && !section.NoTransaction {
-			return nil, fmt.Errorf("migrasql: %s: %s on line %d begins or ends a transaction, but the section runs in one already; remove it, and if the section can't run in one transaction, add notransaction to its \"+migrate %s\" directive", id, word, statement.Tokens[0].Line, section.Name)
+		word, begins, ends := parse.TransactionControl(statement.Tokens)
+		switch {
+		case !begins && !ends:
+		case !section.NoTransaction:
+			return nil, fmt.Errorf("migrasql: %s: %s on line %d begins or ends a transaction, but the section runs in one already; remove it, and if the section can't run in one transaction, add notransaction to its \"+migrate %s\" directive", id, word, line, section.Name)
+		case ends && openLine == 0:
+			return nil, fmt.Errorf("migrasql: %s: %s on line %d has no transaction to end, the \"+migrate %s\" section runs without one; remove it, or add BEGIN where the transaction should start", id, word, line, section.Name)
+		case begins:
+			openWord, openLine = word, line
+		default:
+			openWord, openLine = "", 0
 		}
 		*current = append(*current, statement.Body())
-		*currentLines = append(*currentLines, statement.Tokens[0].Line)
+		*currentLines = append(*currentLines, line)
+	}
+	if err := endSection(); err != nil {
+		return nil, err
 	}
 
 	if _, ok := directiveLines["Up"]; !ok {

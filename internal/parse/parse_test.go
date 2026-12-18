@@ -585,21 +585,27 @@ func TestParse(t *testing.T) {
 
 func TestTransactionControl(t *testing.T) {
 	cases := []struct {
-		input string
-		want  string // "" for a statement which doesn't begin or end a transaction
+		input        string
+		word         string // "" for a statement which neither begins nor ends a transaction
+		begins, ends bool
 	}{
-		{input: "BEGIN", want: "BEGIN"},
-		{input: "begin transaction isolation level serializable", want: "BEGIN"},
-		{input: "BEGIN IMMEDIATE", want: "BEGIN"},
-		{input: "/* go */ BEGIN WORK", want: "BEGIN"},
-		{input: "START TRANSACTION READ WRITE", want: "START TRANSACTION"},
-		{input: "COMMIT", want: "COMMIT"},
-		{input: "COMMIT WORK AND CHAIN", want: "COMMIT"},
-		{input: "END", want: "END"},
-		{input: "END TRANSACTION", want: "END"},
-		{input: "ROLLBACK", want: "ROLLBACK"},
-		{input: "ROLLBACK TRANSACTION", want: "ROLLBACK"},
-		{input: "ABORT", want: "ABORT"},
+		{input: "BEGIN", word: "BEGIN", begins: true},
+		{input: "begin transaction isolation level serializable", word: "BEGIN", begins: true},
+		{input: "BEGIN IMMEDIATE", word: "BEGIN", begins: true},
+		{input: "/* go */ BEGIN WORK", word: "BEGIN", begins: true},
+		{input: "START TRANSACTION READ WRITE", word: "START TRANSACTION", begins: true},
+		{input: "COMMIT", word: "COMMIT", ends: true},
+		{input: "COMMIT WORK", word: "COMMIT", ends: true},
+		{input: "END", word: "END", ends: true},
+		{input: "END TRANSACTION", word: "END", ends: true},
+		{input: "ROLLBACK", word: "ROLLBACK", ends: true},
+		{input: "ROLLBACK TRANSACTION", word: "ROLLBACK", ends: true},
+		{input: "ABORT", word: "ABORT", ends: true},
+		{input: "COMMIT AND NO CHAIN", word: "COMMIT", ends: true},
+		{input: "COMMIT WORK AND CHAIN", word: "COMMIT AND CHAIN", begins: true, ends: true},
+		{input: "rollback and chain", word: "ROLLBACK AND CHAIN", begins: true, ends: true},
+		{input: "END TRANSACTION AND CHAIN", word: "END AND CHAIN", begins: true, ends: true},
+		{input: "ABORT AND CHAIN", word: "ABORT AND CHAIN", begins: true, ends: true},
 		{input: "ROLLBACK TO SAVEPOINT s"},
 		{input: "ROLLBACK WORK TO s"},
 		{input: "COMMIT PREPARED 'tx'"},
@@ -619,9 +625,9 @@ func TestTransactionControl(t *testing.T) {
 			if err != nil || len(stmts) != 1 {
 				t.Fatalf("Parse(%q) = %d statements, %v", tt.input, len(stmts), err)
 			}
-			got, ok := TransactionControl(stmts[0].Tokens)
-			if got != tt.want || ok != (tt.want != "") {
-				t.Errorf("TransactionControl(%q) = %q, %t, want %q", tt.input, got, ok, tt.want)
+			word, begins, ends := TransactionControl(stmts[0].Tokens)
+			if word != tt.word || begins != tt.begins || ends != tt.ends {
+				t.Errorf("TransactionControl(%q) = %q, %t, %t, want %q, %t, %t", tt.input, word, begins, ends, tt.word, tt.begins, tt.ends)
 			}
 		})
 	}
