@@ -76,8 +76,9 @@ type Migrator struct {
 	// Lock, if set, is held for the whole of each Status, Plan, Exec and
 	// Mark call, so Migrators with the same Schema and Table wait for each
 	// other.
-	// Use PostgresLock or MySQLLock, or a LockFunc of your own. If Lock is
-	// nil nothing is locked, so do not run two Migrators against the same
+	// Use PostgresLock or MySQLLock, AutoLock to have the database asked
+	// which of them applies, or a LockFunc of your own. If Lock is nil
+	// nothing is locked, so do not run two Migrators against the same
 	// database at the same time. SQLite has no lock which lasts longer than
 	// a transaction, so leave Lock nil for SQLite.
 	Lock LockFunc
@@ -125,12 +126,12 @@ type Migrator struct {
 	// print it or to log it with LogEvents. Every call reports
 	// EventLockWaiting and EventLocked when Lock is set; Exec and Mark also
 	// report their migrations, and Exec reports each statement. It is
-	// called on the goroutine which made the call, and except for
-	// EventLockWaiting while the lock is held, so it should return quickly.
+	// called on the goroutine which made the call and, except for
+	// EventLockWaiting, while the lock is held, so it should return quickly.
 	OnEvent func(Event)
 }
 
-// ExecOptions limits which migrations Plan and Exec choose.
+// ExecOptions limits which migrations Plan, Exec and Mark choose.
 type ExecOptions struct {
 	// Max, if above zero, is the most migrations to run.
 	Max int
@@ -199,7 +200,7 @@ const (
 	EventFailed
 	// EventChanged is reported before any migration runs, for each applied
 	// migration whose Up statements no longer match the checksum recorded
-	// when it was applied. It is a warning, the migrations still run.
+	// when it was applied. It is a warning; the migrations still run.
 	EventChanged
 	// EventLockWaiting is reported before the lock is requested, so a
 	// caller can show that it may wait for another Migrator. It is only
@@ -248,6 +249,7 @@ type Event struct {
 	// EventLockWaiting and EventLocked.
 	Migration *Migration
 	// Marked is true when the event comes from Mark, so no statements run.
+	// It is not set for EventLockWaiting and EventLocked.
 	Marked bool
 	// Duration is how long the migration took for EventCompleted and
 	// EventFailed, how long the statement took for EventStatement, and how

@@ -154,7 +154,7 @@ Commands:
 
 | URL | Driver tried | Lock |
 |---|---|---|
-| `postgres://user:pass@host:5432/db?sslmode=disable` | `pgx`, then `postgres` (lib/pq) | PostgreSQL advisory lock |
+| `postgres://user:pass@host:5432/db?sslmode=disable` | `pgx` or `pgx/v5`, then `postgres` (lib/pq) | PostgreSQL advisory lock |
 | `mysql://user:pass@host:3306/db` | `mysql` (go-sql-driver), with the URL converted to its DSN format | `GET_LOCK` |
 | `sqlite:path/app.db` or `file:app.db?...` | `sqlite` (modernc), then `sqlite3` (mattn) | none |
 
@@ -366,7 +366,7 @@ To make a changed migration an error instead, pass `-reject-changed` (`Migrator.
 - `VACUUM`, and `CLUSTER` without a table name
 - `CREATE DATABASE`, `DROP DATABASE`, `ALTER DATABASE ... SET TABLESPACE`
 - `CREATE TABLESPACE`, `DROP TABLESPACE`
-- `CREATE SUBSCRIPTION` (unless `create_slot = false`), `DROP SUBSCRIPTION`
+- `CREATE SUBSCRIPTION` (unless `create_slot = false` or `connect = false`), `DROP SUBSCRIPTION`
 - `ALTER SYSTEM`
 
 The check reads each statement's keywords, so it can't see statements run by a `DO` block or a function, or ones refused only for some tables, such as `REINDEX TABLE` of a partitioned table.
@@ -409,7 +409,7 @@ RESET statement_timeout;
 - Supabase's port 6543
 - Neon's `-pooler` host
 
-migrasql sends the lock statements and migration SQL without bind parameters, so they also work through poolers which don't support prepared statements.
+**Prepared statements.** The pgx driver, which the `migrasql` command uses, prepares statements on the server by default, including migrasql's lock and history queries. If you connect through a pooler which doesn't support prepared statements, add `default_query_exec_mode=simple_protocol` to the URL.
 
 **Compatible databases** (best effort, not tested in CI):
 - **Amazon RDS and Aurora, Cloud SQL, AlloyDB, Neon, Supabase, TimescaleDB, Citus:** these behave like PostgreSQL. Follow the pooler note above.
@@ -451,6 +451,8 @@ END;
 ```
 
 ### SQLite
+
+**Quoted names:** quote names with double quotes, such as `"end date"`, not SQLite's square brackets. Brackets are read as punctuation, so the name inside them is read as SQL: repeated spaces in it are collapsed into one, and a word such as `end`, or a `;` or `--`, can split the statement in the wrong place.
 
 **Rebuilding a table:** SQLite's `ALTER TABLE` can only rename a table, and rename, add or drop a column. Other changes, such as changing a column's type, `NOT NULL` or constraints, need the table rebuilt: create a new table, copy the rows into it, drop the old table and rename the new one, as described under "Making Other Kinds Of Table Schema Changes" in the SQLite `ALTER TABLE` documentation.
 

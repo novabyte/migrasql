@@ -35,7 +35,7 @@ type MigrationDirection int
 const (
 	// Up means apply the migration to move the schema forwards.
 	Up MigrationDirection = iota
-	// Down means rollback the migration to move the schema backwards.
+	// Down means roll back the migration to move the schema backwards.
 	Down
 )
 
@@ -53,7 +53,7 @@ func (d MigrationDirection) String() string {
 
 // Migration represents a database migration.
 type Migration struct {
-	// ID is the migration identifier like a timestamp or filename.
+	// ID is the migration identifier, such as a timestamp or filename.
 	ID string
 	// UpStatements are SQL statements to apply the migration.
 	UpStatements []string
@@ -70,11 +70,11 @@ type Migration struct {
 	downLines []int
 }
 
-// Checksum returns the SHA-256 digest of UpStatements as 64 lowercase hex
-// digits. It is stored in the history table when the migration is applied, so
-// a later change to the Up statements can be reported. Statements read from
-// files are compacted first, so changes to comments and whitespace outside
-// strings do not change the checksum.
+// Checksum returns the SHA-256 digest of UpStatements, each followed by a NUL
+// byte, as 64 lowercase hex digits. It is stored in the history table when the
+// migration is applied, so a later change to the Up statements can be
+// reported. Statements read from files are compacted first, so changes to
+// comments and whitespace outside strings do not change the checksum.
 func (m *Migration) Checksum() string {
 	h := sha256.New()
 	for _, statement := range m.UpStatements {

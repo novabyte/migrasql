@@ -87,16 +87,19 @@ type Options struct {
 	Dir string
 	// Open, if set, opens the database instead of sql.Open. It receives
 	// the database/sql driver name and data source name chosen from the
-	// database URL and the -driver flag.
+	// database URL and the -driver flag. The command closes the database
+	// it returns when it ends.
 	Open func(ctx context.Context, driver, dsn string) (*sql.DB, error)
 	// Name is the program name shown in help. Empty means "migrasql".
 	Name string
 	// Version is printed by the version command. Empty means the version
 	// of the migrasql module from the program's build information.
 	Version string
-	// Stdout receives command output. Nil means os.Stdout.
+	// Stdout receives command output, text progress and the output of the
+	// help command. Nil means os.Stdout.
 	Stdout io.Writer
-	// Stderr receives errors, warnings and help. Nil means os.Stderr.
+	// Stderr receives errors, warnings, waits for the lock, JSON progress,
+	// and usage for -h or an invalid command line. Nil means os.Stderr.
 	Stderr io.Writer
 
 	// now returns the current time, for tests. Nil means time.Now.
