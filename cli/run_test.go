@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -46,7 +47,7 @@ func TestRun(t *testing.T) {
 	dir := t.TempDir()
 	dsn := "root:" + secret + "@tcp(db/app"
 	app := &migrasql.Migrator{DB: unreachableDB(t), Source: &migrasql.FSMigrationSource{FileSystem: embeddedFiles}, Table: "app_migrations"}
-	locked := &migrasql.Migrator{DB: app.DB, Source: app.Source, Lock: migrasql.PostgresLock}
+	allowing := &migrasql.Migrator{DB: app.DB, Source: app.Source, AllowMissing: true}
 	opened := Options{Open: func(_ context.Context, driver, dsn string) (*sql.DB, error) {
 		return nil, fmt.Errorf("opened %s %s", driver, dsn)
 	}}
@@ -69,10 +70,7 @@ func TestRun(t *testing.T) {
 		{name: "unknown flag after the name", args: []string{"new", "a", "-x"}, wantCode: ExitUsage, want: "flag provided but not defined: -x"},
 		{name: "library error", opts: Options{Migrator: app, Name: "app migrate"}, args: []string{"status"}, wantCode: ExitError, want: "app migrate status: test database has no connections"},
 		{name: "library error in json", opts: Options{Migrator: app}, args: []string{"-log-format", "json", "status"}, wantCode: ExitError, want: `"error":"test database has no connections"`},
-		{name: "embedded help lists every flag", opts: Options{Migrator: app}, args: []string{"help", "up"}, want: "  -url URL"},
-		{name: "embedded help shows template defaults", opts: Options{Migrator: app}, args: []string{"help", "up"}, want: `(default "app_migrations")`},
-		{name: "embedded help shows the program's database", opts: Options{Migrator: app}, args: []string{"help", "up"}, want: "(default the program's database)"},
-		{name: "embedded help shows the program's lock", opts: Options{Migrator: locked}, args: []string{"help", "up"}, want: "(default the program's lock)"},
+		{name: "embedded help shows template defaults", opts: Options{Migrator: allowing}, args: []string{"help", "up"}, want: "ignore applied migrations which are not in the source (default true)"},
 		{name: "embedded help for -dir", opts: Options{Migrator: app}, args: []string{"help", "new"}, want: "directory which new writes migration files to"},
 		{name: "embedded -dir", opts: Options{Migrator: app}, args: []string{"-dir", "x", "up", "-dry-run"}, wantCode: ExitUsage, want: "-dir is only used by new, the migrations are built into the program"},
 		{name: "embedded -dir for validate", opts: Options{Migrator: app}, args: []string{"validate", "-dir", "x"}, wantCode: ExitUsage, want: "-dir is only used by new, the migrations are built into the program"},
@@ -112,10 +110,11 @@ func TestErrorMessage(t *testing.T) {
 		{name: "joined", err: errors.Join(errors.New("migrasql: up 001_a.sql: failed"), errors.New("migrasql: unlock: failed")), want: "up 001_a.sql: failed\nunlock: failed"},
 		{name: "changed", err: fmt.Errorf("migrasql: applied migration %q was %w; restore it, or unset RejectChanged to only warn", "001_a.sql", migrasql.ErrChanged), want: `applied migration "001_a.sql" was changed after being applied; restore it, or pass -reject-changed=false to only warn`},
 		{name: "missing", err: fmt.Errorf("migrasql: applied migration %q is %w; set AllowMissing to ignore it", "001_a.sql", migrasql.ErrMissing), want: `applied migration "001_a.sql" is not in the source; pass -allow-missing to ignore it`},
-		{name: "missing rollback", err: fmt.Errorf("migrasql: applied migration %q is %w, so it can't be rolled back; restore its file, or remove its record with Mark", "001_a.sql", migrasql.ErrMissing), want: `applied migration "001_a.sql" is not in the source, so it can't be rolled back; restore its file, or remove its record with unmark -allow-missing`},
+		{name: "missing rollback", err: fmt.Errorf("migrasql: applied migration %q is %w, so it can't be rolled back; restore its file or run the release which has it, or remove its record with Mark", "001_a.sql", migrasql.ErrMissing), want: `applied migration "001_a.sql" is not in the source, so it can't be rolled back; restore its file or run the release which has it, or remove its record with unmark -allow-missing`},
 		{name: "out of order", err: fmt.Errorf("migrasql: pending migration %q is %w; set AllowOutOfOrder to apply it", "001_a.sql", migrasql.ErrOutOfOrder), want: `pending migration "001_a.sql" is out of order; pass -allow-out-of-order to apply it`},
 		{name: "no down", err: fmt.Errorf("migrasql: migration %q has %w; set AllowNoDown to only remove it from the history table", "001_a.sql", migrasql.ErrNoDown), want: `migration "001_a.sql" has no Down statements; pass -allow-no-down to only remove it from the history table`},
-		{name: "lock", err: errors.New(`migrasql: lock: cannot choose a lock for this database, version() is "CockroachDB"; use PostgresLock or MySQLLock, or no lock and one migrator at a time`), want: `lock: cannot choose a lock for this database, version() is "CockroachDB"; pass -lock postgres or -lock mysql, or -lock none and run one migrator at a time`},
+		{name: "lock", err: errors.New(`migrasql: lock: cannot choose a lock for this database, version() is "Unknown 1.0"; use PostgresLock or MySQLLock, or no lock and one migrator at a time`), want: `lock: cannot choose a lock for this database, version() is "Unknown 1.0"; pass -lock postgres or -lock mysql, or -lock none and run one migrator at a time`},
+		{name: "cockroachdb lock", err: errors.New(`migrasql: lock: cannot lock CockroachDB, it has no lock which lasts for a session; use no lock and one migrator at a time, or a LockFunc of your own`), want: `lock: cannot lock CockroachDB, it has no lock which lasts for a session; pass -lock none and run one migrator at a time`},
 		{name: "not a refusal", err: errors.New("migrasql: exec: set AllowMissing"), want: "exec: set AllowMissing"},
 	}
 	for _, tt := range cases {
@@ -172,5 +171,21 @@ func TestNotifyContext(t *testing.T) {
 	}
 	if sig := stop(); sig != syscall.SIGTERM {
 		t.Errorf("stop() = %v, want SIGTERM", sig)
+	}
+}
+
+// TestMainArgs checks that Main runs with Options.Args rather than the
+// program's arguments. Main exits, so it runs in a child process, whose own
+// arguments are not a valid command line.
+func TestMainArgs(t *testing.T) {
+	if os.Getenv("MIGRASQL_TEST_MAIN") == "1" {
+		Main(Options{Name: "app migrate", Version: "v1.2.3", Args: []string{"version"}})
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMainArgs$")
+	cmd.Env = append(os.Environ(), "MIGRASQL_TEST_MAIN=1")
+	out, err := cmd.Output()
+	if err != nil || string(out) != "app migrate v1.2.3\n" {
+		t.Errorf("Main() printed %q, error %v, want the version command run", out, err)
 	}
 }

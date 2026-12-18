@@ -88,11 +88,21 @@ type Migrator struct {
 	// has applied migrations which the source doesn't have. Otherwise they
 	// return an error wrapping ErrMissing. Exec with Down still fails if it
 	// has to roll one back, while Mark with Down removes its record.
+	//
+	// A program with built-in migrations sets it so that an older release
+	// still runs on a database which a newer release migrated. It also
+	// ignores a migration whose file was deleted or renamed by mistake. To
+	// tell those apart, compare the IDs of the Missing migrations in Status
+	// with the source's: only a newer release adds IDs which sort after all
+	// of them.
 	AllowMissing bool
 	// AllowNoDown, if true, lets Down roll back a migration which has no
 	// Down statements by only removing it from the history table.
 	// Otherwise Plan and Exec return an error wrapping ErrNoDown, so that a
-	// rollback never silently does nothing.
+	// rollback never silently does nothing. Leave the Down section out of a
+	// migration which can't be undone, such as one which creates the whole
+	// schema, and AllowNoDown unset: removing its record would leave its
+	// tables, so applying it again would fail.
 	AllowNoDown bool
 	// RejectChanged, if true, makes Plan and Exec return an error wrapping
 	// ErrChanged when an applied migration's Up section no longer matches
@@ -716,7 +726,7 @@ func (m *Migrator) plan(s *session, direction MigrationDirection, opts ExecOptio
 			if migration == nil {
 				// AllowMissing is set, or the check above would have failed.
 				if !mark {
-					return nil, fmt.Errorf("migrasql: applied migration %q is %w, so it can't be rolled back; restore its file, or remove its record with Mark", id, ErrMissing)
+					return nil, fmt.Errorf("migrasql: applied migration %q is %w, so it can't be rolled back; restore its file or run the release which has it, or remove its record with Mark", id, ErrMissing)
 				}
 				// The ID comes from the history table, and run writes it
 				// into SQL, so it must follow the same rules as the source.

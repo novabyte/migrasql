@@ -50,22 +50,27 @@ const libraryPath = "github.com/novabyte/migrasql"
 //
 // To run a program's own migrations against its own database, for example as
 // the "migrate" subcommand of an application server, set Migrator to the
-// Migrator the program uses. Then the program's database, migrations and
-// settings are used, and the flags for them change those settings only when
-// they are given.
+// Migrator the program uses, and either set its DB or set OpenDB. Then the
+// commands use the program's database, migrations and settings, and leave
+// out the flags which would choose another database or change a setting the
+// program made.
 type Options struct {
 	// Migrator, if set, is the template for the Migrator which commands
 	// use. Its fields are copied, never changed:
-	//   - DB is used unless -url, -url-env or -driver is given, and the
-	//     command never closes it.
+	//   - DB, if set, is the program's database, which the command never
+	//     closes. The command line can't choose another, so -url, -url-env
+	//     and -driver are left out.
 	//   - Source, if set, provides the migrations instead of the directory
 	//     named by -dir, for example migrations embedded in the program
 	//     with an embed.FS and migrasql.FSMigrationSource. The new command
-	//     still writes files to -dir, and other commands reject -dir.
-	//   - Table, Schema, the Allow fields and RejectChanged are the
-	//     defaults of their flags.
-	//   - Lock is used unless -lock is given. A nil Lock means the -lock
-	//     default, auto, which uses migrasql.AutoLock with DB.
+	//     still writes files to -dir, which must then exist, and other
+	//     commands reject -dir.
+	//   - Table, Schema and Lock, if set, are used as they are, and -table,
+	//     -schema and -lock are left out. A nil Lock leaves -lock to choose
+	//     the lock, auto by default, which uses migrasql.AutoLock with the
+	//     program's database.
+	//   - The Allow fields and RejectChanged are the defaults of their
+	//     flags.
 	//   - OnEvent is called as well as the command's own progress output.
 	//   - ReuseConnection is kept.
 	Migrator *migrasql.Migrator
@@ -79,6 +84,24 @@ type Options struct {
 	// database URL and the -driver flag. The command closes the database
 	// it returns when it ends.
 	Open func(ctx context.Context, driver, dsn string) (*sql.DB, error)
+	// OpenDB, if set, opens the program's database, for a program which
+	// doesn't have it open already in Migrator.DB. A command calls it
+	// only when it needs a database, after the command line is parsed, so
+	// it can use the values of Flags, and closes the database it returns
+	// when it ends. Help, new, validate and version never call it. As
+	// with Migrator.DB, -url, -url-env and -driver are left out. It is not
+	// called when Migrator.DB is set.
+	OpenDB func(ctx context.Context) (*sql.DB, error)
+	// Flags, if set, registers the program's own flags on fs, such as the
+	// ones which choose its configuration or the database OpenDB opens.
+	// Every command accepts them, before or after its name, and help lists
+	// them with the global flags. The flag package panics if one has the
+	// name of a flag of the tool.
+	Flags func(fs *flag.FlagSet)
+	// Args are the arguments which Main runs with, without the program
+	// name. Nil means os.Args[1:]. Set it to run the tool as a subcommand,
+	// such as to os.Args[2:] for "app migrate up". Run ignores it.
+	Args []string
 	// Name is the program name shown in help. Empty means "migrasql".
 	Name string
 	// Version is printed by the version command. Empty means the version
@@ -102,8 +125,12 @@ type Options struct {
 // signal, the status is 128 plus the signal number, such as 130 for an
 // interrupt, as shells report for a program which a signal ended.
 func Main(opts Options) {
+	args := opts.Args
+	if args == nil {
+		args = os.Args[1:]
+	}
 	ctx, stop := notifyContext(context.Background())
-	code := Run(ctx, os.Args[1:], opts)
+	code := Run(ctx, args, opts)
 	os.Exit(exitStatus(code, stop()))
 }
 
@@ -163,13 +190,16 @@ type config struct {
 }
 
 type runner struct {
-	opts   Options
-	cfg    config
-	set    map[string]bool // flags given on the command line
-	name   string
-	stdout io.Writer
-	stderr io.Writer
-	now    func() time.Time
+	opts Options
+	cfg  config
+	// program holds the flags of Options.Flags, which every FlagSet
+	// shares.
+	program *flag.FlagSet
+	set     map[string]bool // flags given on the command line
+	name    string
+	stdout  io.Writer
+	stderr  io.Writer
+	now     func() time.Time
 }
 
 type command struct {
@@ -256,6 +286,7 @@ var libraryHints = []struct {
 	{migrasql.ErrOutOfOrder, "set AllowOutOfOrder", "pass -allow-out-of-order"},
 	{migrasql.ErrNoDown, "set AllowNoDown", "pass -allow-no-down"},
 	{nil, "use PostgresLock or MySQLLock, or no lock and one migrator at a time", "pass -lock postgres or -lock mysql, or -lock none and run one migrator at a time"},
+	{nil, "use no lock and one migrator at a time, or a LockFunc of your own", "pass -lock none and run one migrator at a time"},
 }
 
 // errorMessage returns the message of err without libraryPrefix, which the
@@ -290,9 +321,6 @@ func newRunner(opts Options) *runner {
 		r.cfg.table, r.cfg.schema = m.Table, m.Schema
 		r.cfg.allowOutOfOrder, r.cfg.allowMissing, r.cfg.allowNoDown = m.AllowOutOfOrder, m.AllowMissing, m.AllowNoDown
 		r.cfg.rejectChanged = m.RejectChanged
-		if m.Lock != nil {
-			r.cfg.lock = ""
-		}
 	}
 	if r.stdout == nil {
 		r.stdout = os.Stdout
@@ -302,6 +330,10 @@ func newRunner(opts Options) *runner {
 	}
 	if r.now == nil {
 		r.now = time.Now
+	}
+	r.program = flag.NewFlagSet(r.name, flag.ContinueOnError)
+	if opts.Flags != nil {
+		opts.Flags(r.program)
 	}
 	return r
 }
@@ -443,37 +475,36 @@ func isBoolFlag(f *flag.Flag) bool {
 
 // globalFlags registers the flags every command accepts. The defaults are the
 // current configuration, so the flags can be given before or after the command
-// name.
+// name. Flags for settings the program provides are left out, and the
+// program's own flags are added.
 func (r *runner) globalFlags(fs *flag.FlagSet) {
 	c := &r.cfg
+	m := r.opts.Migrator
 	// The flag package shows no default for an empty value, so the
 	// defaults which are not the flag's value are written out.
 	urlDefault := "$" + defaultURLEnv
-	if r.opts.Migrator != nil && r.opts.Migrator.DB != nil {
-		urlDefault = "the program's database"
-	}
 	dirUsage := "`directory` of migration files"
 	if r.embedded() {
-		dirUsage = "`directory` which new writes migration files to"
+		dirUsage = "`directory` which new writes migration files to, which must exist"
 	}
-	tableUsage := "history table `name`"
-	if c.table == "" {
-		tableUsage += " (default " + strconv.Quote(migrasql.DefaultTable) + ")"
+	if !r.programDB() {
+		fs.StringVar(&c.url, "url", c.url, "database `URL`, such as postgres://user:pass@host/db, mysql://user:pass@host/db or sqlite:path.db (default "+urlDefault+")")
+		// Help would show a -url given before the command as the default,
+		// secrets included.
+		fs.Lookup("url").DefValue = ""
+		fs.StringVar(&c.urlEnv, "url-env", c.urlEnv, "`name` of the environment variable which holds the database URL, read when -url is not given")
+		fs.StringVar(&c.driver, "driver", c.driver, "database/sql `driver` name (default chosen by the URL scheme); a URL which is not postgres, mysql or sqlite is passed to it unchanged")
 	}
-	lockUsage := "migration lock `mode`: auto, postgres, mysql or none; auto locks PostgreSQL and MySQL only"
-	if c.lock == "" && r.programLock() {
-		lockUsage += " (default the program's lock)"
-	}
-	fs.StringVar(&c.url, "url", c.url, "database `URL`, such as postgres://user:pass@host/db, mysql://user:pass@host/db or sqlite:path.db (default "+urlDefault+")")
-	// Help would show a -url given before the command as the default,
-	// secrets included.
-	fs.Lookup("url").DefValue = ""
-	fs.StringVar(&c.urlEnv, "url-env", c.urlEnv, "`name` of the environment variable which holds the database URL, read when -url is not given")
-	fs.StringVar(&c.driver, "driver", c.driver, "database/sql `driver` name (default chosen by the URL scheme); a URL which is not postgres, mysql or sqlite is passed to it unchanged")
 	fs.StringVar(&c.dir, "dir", c.dir, dirUsage)
-	fs.StringVar(&c.table, "table", c.table, tableUsage)
-	fs.StringVar(&c.schema, "schema", c.schema, "`schema` which holds the history table")
-	fs.StringVar(&c.lock, "lock", c.lock, lockUsage)
+	if m == nil || m.Table == "" {
+		fs.StringVar(&c.table, "table", c.table, "history table `name` (default "+strconv.Quote(migrasql.DefaultTable)+")")
+	}
+	if m == nil || m.Schema == "" {
+		fs.StringVar(&c.schema, "schema", c.schema, "`schema` which holds the history table")
+	}
+	if !r.programLock() {
+		fs.StringVar(&c.lock, "lock", c.lock, "migration lock `mode`: auto, postgres, mysql or none; auto locks PostgreSQL and MySQL only")
+	}
 	fs.DurationVar(&c.timeout, "timeout", c.timeout, "time limit for the command, including the wait for the lock, such as 30s or 5m (default no limit)")
 	fs.BoolVar(&c.allowOutOfOrder, "allow-out-of-order", c.allowOutOfOrder, "apply pending migrations which sort before applied ones")
 	fs.BoolVar(&c.allowMissing, "allow-missing", c.allowMissing, "ignore applied migrations which are not in the source")
@@ -481,6 +512,12 @@ func (r *runner) globalFlags(fs *flag.FlagSet) {
 	fs.BoolVar(&c.rejectChanged, "reject-changed", c.rejectChanged, "fail instead of warning when an applied migration was changed, and make status exit 1")
 	fs.BoolVar(&c.verbose, "v", c.verbose, "also show each statement and each wait for the lock")
 	fs.StringVar(&c.logFormat, "log-format", c.logFormat, "progress `format`: text, or json for JSON lines on stderr, errors included")
+	// Sharing each Value keeps a value given before the command, and the
+	// default from before any was given keeps it out of help.
+	r.program.VisitAll(func(f *flag.Flag) {
+		fs.Var(f.Value, f.Name, f.Usage)
+		fs.Lookup(f.Name).DefValue = f.DefValue
+	})
 }
 
 func (r *runner) commandFlags(cmd command) *flag.FlagSet {
@@ -539,6 +576,12 @@ func (r *runner) usage(fs *flag.FlagSet) {
 	fmt.Fprintf(w, "\nRun \"%s help <command>\" for the flags of a command.\n", r.name)
 }
 
+// programDB reports whether the program provides the database, which the
+// command line then can't replace.
+func (r *runner) programDB() bool {
+	return r.opts.OpenDB != nil || (r.opts.Migrator != nil && r.opts.Migrator.DB != nil)
+}
+
 // programLock reports whether the program provides the lock.
 func (r *runner) programLock() bool {
 	return r.opts.Migrator != nil && r.opts.Migrator.Lock != nil
@@ -547,12 +590,6 @@ func (r *runner) programLock() bool {
 // embedded reports whether the program provides the migrations.
 func (r *runner) embedded() bool {
 	return r.opts.Migrator != nil && r.opts.Migrator.Source != nil
-}
-
-// urlGiven reports whether the command line chooses a database, which then
-// replaces one the program provides.
-func (r *runner) urlGiven() bool {
-	return r.set["url"] || r.set["url-env"] || r.set["driver"]
 }
 
 func (r *runner) help(global *flag.FlagSet, args []string) int {
@@ -610,7 +647,12 @@ func (r *runner) source() (migrasql.MigrationSource, error) {
 	}
 }
 
+// databaseURL returns the database URL from the command line or the
+// environment, or "" when the program provides the database.
 func (r *runner) databaseURL() string {
+	if r.programDB() {
+		return ""
+	}
 	if r.cfg.url != "" {
 		return r.cfg.url
 	}
@@ -619,11 +661,11 @@ func (r *runner) databaseURL() string {
 
 // migrator returns the Migrator for a command, which prints progress, and a
 // function which closes its database if the command opened it. It starts from
-// Options.Migrator, uses the program's database unless the command line
-// chooses one, and applies the flags.
+// Options.Migrator, uses the program's database if there is one, and applies
+// the flags.
 func (r *runner) migrator(ctx context.Context) (*migrasql.Migrator, func(), error) {
-	// An empty -lock, the default when the program has a lock, means that lock.
-	keepLock := r.cfg.lock == "" && r.programLock()
+	// -lock is left out when the program has a lock.
+	keepLock := r.programLock()
 	if !keepLock {
 		if _, err := lockFor(r.cfg.lock, engineUnknown); err != nil {
 			return nil, nil, &usageError{msg: err.Error()}
@@ -655,7 +697,7 @@ func (r *runner) migrator(ctx context.Context) (*migrasql.Migrator, func(), erro
 		m.OnEvent = onEvent
 	}
 
-	if m.DB != nil && !r.urlGiven() {
+	if r.programDB() {
 		if !keepLock {
 			if r.cfg.lock == "auto" {
 				m.Lock = migrasql.AutoLock
@@ -663,7 +705,17 @@ func (r *runner) migrator(ctx context.Context) (*migrasql.Migrator, func(), erro
 				return nil, nil, err
 			}
 		}
-		return &m, func() {}, nil
+		if m.DB != nil {
+			return &m, func() {}, nil
+		}
+		if m.DB, err = r.opts.OpenDB(ctx); err != nil {
+			return nil, nil, fmt.Errorf("open the database: %w", err)
+		}
+		if m.DB == nil {
+			return nil, nil, errors.New("open the database: OpenDB returned no database")
+		}
+		db := m.DB
+		return &m, func() { db.Close() }, nil
 	}
 
 	rawURL := r.databaseURL()
@@ -1113,6 +1165,14 @@ func (r *runner) newCommand(*flag.FlagSet) func(context.Context, []string) error
 		check := &migrasql.MemoryMigrationSource{Migrations: []*migrasql.Migration{{ID: file}}}
 		if _, err := check.Load(ctx); err != nil {
 			return usagef("%s", errorMessage(err))
+		}
+		// The program embeds the migrations in the directory, so it exists
+		// in the program's source. Anywhere else, such as where the
+		// program is deployed, a new file would never be embedded.
+		if r.embedded() {
+			if _, err := os.Stat(r.cfg.dir); errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("directory %q does not exist; run new from the program's module root, where it embeds the migrations from", r.cfg.dir)
+			}
 		}
 		if err := os.MkdirAll(r.cfg.dir, 0o755); err != nil {
 			return err

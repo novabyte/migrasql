@@ -36,13 +36,18 @@
 //
 // Add it to the module as a tool with "go get -tool ./cmd/migrate", and run it
 // with "go tool migrate up". With migrations built into the program, -dir only
-// tells new where to write files, and is an error for every other command.
+// tells new where to write files, and is an error for every other command. new
+// refuses a directory which doesn't exist, as where the program is deployed.
 //
 // An application server can instead run its migrations as a subcommand of its
-// own, such as "app migrate up", by passing [Run] the Migrator it already uses
-// as Options.Migrator. Commands then use the application's database, which they
-// never close, and its migrations, table, schema and lock. The matching flags
-// override those only when given. See the subcommand example.
+// own, such as "app migrate up", by calling [Main] with Options.Args set to the
+// arguments after "migrate", and Options.Migrator set to the Migrator it
+// already uses. Commands then use the application's migrations, and its
+// database: Migrator.DB, which they never close, or the one Options.OpenDB
+// opens, only for the commands which need it. Options.Flags adds the
+// application's own flags, such as the ones which choose its configuration.
+// Flags which would choose another database, or another table, schema or lock
+// than the application's, are left out. See the subcommand example.
 //
 // # Commands
 //
@@ -104,7 +109,8 @@
 // statements which PostgreSQL refuses inside a transaction, unless the database
 // URL or -driver names another database. Warnings don't change the exit status.
 //
-// Every command accepts these flags:
+// Every command accepts these flags, apart from those for settings which the
+// program provides, as described above:
 //
 //	-url, -url-env, -driver  the database; see Database URL
 //	-dir                     the directory of migration files (default "migrations")
@@ -122,17 +128,15 @@
 // applied migration was changed. -lock postgres takes a PostgreSQL advisory
 // lock, and -lock mysql a GET_LOCK lock, which MariaDB also supports. -lock auto
 // picks one for the database, as described below, and none for SQLite. With the
-// program's database, -lock auto uses [migrasql.AutoLock], and a lock which the
-// program provides is the default instead of auto.
+// program's database, -lock auto uses [migrasql.AutoLock].
 //
 // # Database URL
 //
 // The database URL is the value of -url or else of the environment variable
 // which -url-env names, DATABASE_URL by default. Prefer the environment
 // variable, since a URL given with -url shows up in process listings and shell
-// history. Errors never include the URL. When the program provides a database
-// in Options.Migrator, commands use it unless -url, -url-env or -driver is
-// given.
+// history. Errors never include the URL. When the program provides a database,
+// commands use it, and -url, -url-env and -driver are left out.
 //
 // The URL's scheme, in any letter case, picks the driver among those the
 // program registers, and the lock which -lock auto takes:
@@ -143,6 +147,11 @@
 //
 // For example: postgres://app@localhost:5432/app, mysql://app@localhost:3306/app
 // or sqlite:app.db.
+//
+// CockroachDB takes postgres:// URLs but has no advisory lock, so use it with
+// -lock none and one migrator at a time. Add autocommit_before_ddl=off to its
+// URL, so that a migration which fails is rolled back as a whole; see the notes
+// on CockroachDB in package migrasql.
 //
 // postgres and mysql URLs need the "//" after the scheme. A mysql URL is
 // converted into the driver's data source name format, so percent-encode

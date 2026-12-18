@@ -6,6 +6,7 @@ package migrasql_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
@@ -59,6 +60,43 @@ func ExampleMigrator_Mark() {
 	migrator := &migrasql.Migrator{DB: db, Source: &migrasql.DirMigrationSource{Dir: "migrations"}}
 	_, err := migrator.Mark(context.Background(), migrasql.Up, migrasql.ExecOptions{Target: "20260301000000_existing_schema.sql"})
 	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+// A LockFunc can prepare the connection of each call as well as lock it.
+// CockroachDB has no lock which lasts for a session, but v26.3 and later have
+// transaction-level advisory locks, in preview. This LockFunc holds one in a
+// transaction on a second connection for the whole call, so the pool must
+// allow two open connections. It also turns autocommit_before_ddl off, so that
+// a migration which fails is rolled back as a whole.
+func ExampleLockFunc_cockroachDB() {
+	var db *sql.DB // a CockroachDB v26.3 or later database, from sql.Open
+
+	// Any number, the same in every program which migrates the database.
+	const lockKey int64 = 4281738227
+	lock := func(ctx context.Context, conn *sql.Conn, schema, table string) (func(context.Context) error, error) {
+		if _, err := conn.ExecContext(ctx, "SET autocommit_before_ddl = off"); err != nil {
+			return nil, err
+		}
+		// The transaction outlasts ctx, which limits only the wait.
+		tx, err := db.BeginTx(context.WithoutCancel(ctx), nil)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", lockKey); err != nil {
+			tx.Rollback()
+			return nil, err
+		}
+		return func(ctx context.Context) error {
+			_, err := conn.ExecContext(ctx, "RESET autocommit_before_ddl")
+			// Ending the transaction releases the lock.
+			return errors.Join(err, tx.Rollback())
+		}, nil
+	}
+
+	migrator := &migrasql.Migrator{DB: db, Source: &migrasql.DirMigrationSource{Dir: "migrations"}, Lock: lock}
+	if _, err := migrator.Exec(context.Background(), migrasql.Up, migrasql.ExecOptions{}); err != nil {
 		log.Fatal(err)
 	}
 }

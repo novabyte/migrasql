@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `cli`: the command line can no longer override settings the program provides. With the program's database, in `Options.Migrator.DB` or `Options.OpenDB`, there is no `-url`, `-url-env`, or `-driver`. When the `Migrator` sets `Table`, `Schema`, or `Lock`, there is no `-table`, `-schema`, or `-lock`. To keep a setting adjustable, leave it unset or add your own flag with `Options.Flags`.
+- `cli`: with embedded migrations, `new` fails when its directory doesn't exist, instead of creating it.
+- Error hints: `AutoLock` on CockroachDB says it has no session lock and suggests running without one. `Down` on a migration missing from the source also suggests running the release which has it.
+
+### Added
+
+- `cli`: `Options.OpenDB` opens the program's database only for commands which need one, so `help` and `validate` work without it.
+- `cli`: `Options.Flags` adds the program's own flags, such as `-config`.
+- `cli`: `Options.Args` sets the arguments for `Main`, so a subcommand such as `app migrate` gets its signal handling and exit statuses.
+
+### Fixed
+
+- Documentation: CockroachDB has no `pg_advisory_lock`, so `PostgresLock` fails there; the docs said it locked nothing but succeeded. They now also explain `autocommit_before_ddl`: since v25.2 it can leave a failed migration half applied. There's a `LockFunc` example that works around both.
+
 ## [0.9.0] - 2026-12-18
 
 The first preview release. It requires Go 1.26 or later. The library has no dependencies outside the standard library; the `migrasql` command adds the pgx driver.

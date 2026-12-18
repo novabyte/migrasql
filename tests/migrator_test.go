@@ -703,12 +703,24 @@ func TestAutoLock(t *testing.T) {
 
 	t.Run("unknown database", func(t *testing.T) {
 		db, mock := newMock(t)
-		mock.ExpectQuery("SELECT version()").WillReturnRows(versionRows("CockroachDB CCL v24.1.0"))
+		mock.ExpectQuery("SELECT version()").WillReturnRows(versionRows("Unknown 1.0"))
 		mock.ExpectClose()
 
 		_, err := migratorFor(db, migrasql.AutoLock, testMigrations()).Status(t.Context())
-		if err == nil || !strings.Contains(err.Error(), `migrasql: lock: cannot choose a lock for this database, version() is "CockroachDB CCL v24.1.0"`) {
+		if err == nil || !strings.Contains(err.Error(), `migrasql: lock: cannot choose a lock for this database, version() is "Unknown 1.0"`) {
 			t.Fatalf("Status() error = %v, want no lock chosen", err)
+		}
+		finish(t, db, mock, true)
+	})
+
+	t.Run("cockroachdb", func(t *testing.T) {
+		db, mock := newMock(t)
+		mock.ExpectQuery("SELECT version()").WillReturnRows(versionRows("CockroachDB CCL v26.4.3"))
+		mock.ExpectClose()
+
+		_, err := migratorFor(db, migrasql.AutoLock, testMigrations()).Status(t.Context())
+		if err == nil || !strings.Contains(err.Error(), "migrasql: lock: cannot lock CockroachDB, it has no lock which lasts for a session") {
+			t.Fatalf("Status() error = %v, want CockroachDB refused", err)
 		}
 		finish(t, db, mock, true)
 	})

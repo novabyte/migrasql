@@ -8,6 +8,9 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"flag"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -63,10 +66,23 @@ var embeddedFiles = fstest.MapFS{
 }
 
 // TestEmbeddedDir checks that new writes to Options.Dir, or -dir if given,
-// when the migrations are built into the program.
+// when the migrations are built into the program, and refuses a directory
+// which doesn't exist, as where the program is deployed.
 func TestEmbeddedDir(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "db", "migrations")
 	opts := Options{Migrator: &migrasql.Migrator{Source: &migrasql.FSMigrationSource{FileSystem: embeddedFiles}}, Dir: dir}
+	got := run(t, opts, nil, "new", "add_email")
+	want := fmt.Sprintf("migrasql new: directory %q does not exist; run new from the program's module root", dir)
+	if got.code != ExitError || !strings.Contains(got.stderr, want) {
+		t.Errorf("new without its directory = %d %q, want %q", got.code, got.stderr, want)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("new without its directory created it, Stat() error = %v", err)
+	}
+
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if got := run(t, opts, nil, "new", "add_email"); got.code != ExitOK {
 		t.Fatalf("new = %d %q", got.code, got.stderr)
 	}
@@ -96,7 +112,7 @@ func TestEmbeddedMigrator(t *testing.T) {
 		return m, closeDB
 	}
 
-	t.Run("template settings are defaults which given flags override", func(t *testing.T) {
+	t.Run("template settings are kept, and flags change the defaults of the others", func(t *testing.T) {
 		appDB := unreachableDB(t)
 		var appEvents []migrasql.EventKind
 		template := &migrasql.Migrator{
@@ -105,7 +121,7 @@ func TestEmbeddedMigrator(t *testing.T) {
 			AllowMissing: true, RejectChanged: true, ReuseConnection: true,
 			OnEvent: func(event migrasql.Event) { appEvents = append(appEvents, event.Kind) },
 		}
-		m, closeDB := migratorFor(t, Options{Migrator: template}, "-allow-missing=false", "status", "-table", "other_migrations", "-allow-no-down")
+		m, closeDB := migratorFor(t, Options{Migrator: template}, "-allow-missing=false", "status", "-allow-no-down")
 		switch {
 		case m.DB != appDB:
 			t.Error("DB is not the program's database")
@@ -113,8 +129,8 @@ func TestEmbeddedMigrator(t *testing.T) {
 			t.Error("Source is not the program's source")
 		case !sameFunc(m.Lock, migrasql.PostgresLock):
 			t.Error("Lock is not the program's lock")
-		case m.Table != "other_migrations" || m.Schema != "app":
-			t.Errorf("Table, Schema = %q, %q, want other_migrations, app", m.Table, m.Schema)
+		case m.Table != "app_migrations" || m.Schema != "app":
+			t.Errorf("Table, Schema = %q, %q, want app_migrations, app", m.Table, m.Schema)
 		case m.AllowMissing || !m.AllowNoDown || m.AllowOutOfOrder || !m.RejectChanged || !m.ReuseConnection:
 			t.Errorf("flags = %+v, want the given flags over the template", m)
 		}
@@ -122,11 +138,48 @@ func TestEmbeddedMigrator(t *testing.T) {
 		if len(appEvents) != 1 {
 			t.Errorf("program's OnEvent got %v, want the event too", appEvents)
 		}
-		if template.Table != "app_migrations" || template.AllowNoDown {
+		if template.AllowMissing != true || template.AllowNoDown {
 			t.Errorf("template changed to %+v", template)
 		}
 		closeDB()
 		checkOpen(t, appDB)
+	})
+
+	t.Run("flags for the program's settings are left out", func(t *testing.T) {
+		template := &migrasql.Migrator{DB: unreachableDB(t), Source: source, Lock: migrasql.PostgresLock, Table: "app_migrations", Schema: "app"}
+		for _, name := range []string{"-url", "-url-env", "-driver", "-table", "-schema", "-lock"} {
+			got := run(t, Options{Migrator: template}, nil, "status", name, "x")
+			if got.code != ExitUsage || !strings.Contains(got.stderr, "flag provided but not defined: "+name) {
+				t.Errorf("status %s = %d %q, want the flag undefined", name, got.code, got.stderr)
+			}
+		}
+		got := run(t, Options{Migrator: template}, nil, "help", "status")
+		for _, name := range []string{"-url", "-url-env", "-driver", "-table", "-schema", "-lock"} {
+			if strings.Contains(got.stdout, "  "+name+" ") {
+				t.Errorf("help lists %s, want it left out\n%s", name, got.stdout)
+			}
+		}
+	})
+
+	t.Run("flags for settings the program leaves unset stay", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			template *migrasql.Migrator
+			want     []string
+		}{
+			{name: "no database", template: &migrasql.Migrator{Source: source}, want: []string{"-url URL", "-url-env name", "-driver driver", "-table name", "-schema schema", "-lock mode"}},
+			{name: "only a database", template: &migrasql.Migrator{DB: unreachableDB(t), Source: source}, want: []string{"-table name", "-schema schema", "-lock mode"}},
+		}
+		for _, tt := range cases {
+			t.Run(tt.name, func(t *testing.T) {
+				got := run(t, Options{Migrator: tt.template}, nil, "help", "status")
+				for _, want := range tt.want {
+					if !strings.Contains(got.stdout, "  "+want+"\n") {
+						t.Errorf("help doesn't list %s\n%s", want, got.stdout)
+					}
+				}
+			})
+		}
 	})
 
 	t.Run("lock", func(t *testing.T) {
@@ -139,10 +192,9 @@ func TestEmbeddedMigrator(t *testing.T) {
 		}{
 			{name: "nil template lock is auto", args: []string{"up"}, want: migrasql.AutoLock},
 			{name: "template lock is kept", template: migrasql.MySQLLock, args: []string{"up"}, want: migrasql.MySQLLock},
-			{name: "empty lock keeps the template lock", template: migrasql.MySQLLock, args: []string{"up", "-lock", ""}, want: migrasql.MySQLLock},
-			{name: "explicit auto", template: migrasql.MySQLLock, args: []string{"-lock", "auto", "up"}, want: migrasql.AutoLock},
+			{name: "explicit auto", args: []string{"-lock", "auto", "up"}, want: migrasql.AutoLock},
 			{name: "explicit postgres", args: []string{"up", "-lock", "postgres"}, want: migrasql.PostgresLock},
-			{name: "explicit none", template: migrasql.PostgresLock, args: []string{"up", "-lock", "none"}},
+			{name: "explicit none", args: []string{"up", "-lock", "none"}},
 		}
 		for _, tt := range cases {
 			t.Run(tt.name, func(t *testing.T) {
@@ -158,7 +210,7 @@ func TestEmbeddedMigrator(t *testing.T) {
 		}
 	})
 
-	t.Run("a URL replaces the program's database", func(t *testing.T) {
+	t.Run("without the program's database, a URL chooses one", func(t *testing.T) {
 		cases := []struct {
 			name, opened string
 			args         []string
@@ -169,10 +221,10 @@ func TestEmbeddedMigrator(t *testing.T) {
 		}
 		for _, tt := range cases {
 			t.Run(tt.name, func(t *testing.T) {
-				appDB, urlDB := unreachableDB(t), unreachableDB(t)
+				urlDB := unreachableDB(t)
 				var opened string
 				opts := Options{
-					Migrator: &migrasql.Migrator{DB: appDB, Source: source},
+					Migrator: &migrasql.Migrator{Source: source},
 					Open: func(_ context.Context, driver, dsn string) (*sql.DB, error) {
 						opened = driver + " " + dsn
 						return urlDB, nil
@@ -187,7 +239,6 @@ func TestEmbeddedMigrator(t *testing.T) {
 				}
 				closeDB()
 				checkClosed(t, urlDB)
-				checkOpen(t, appDB)
 			})
 		}
 	})
@@ -206,4 +257,97 @@ func TestEmbeddedMigrator(t *testing.T) {
 			t.Errorf("status -lock '' without a program lock = %d %q, want a usage error", got.code, got.stderr)
 		}
 	})
+}
+
+// TestOpenDB checks that commands open the program's database with OpenDB
+// only when they need one, after the command line is parsed, and close it.
+func TestOpenDB(t *testing.T) {
+	source := &migrasql.FSMigrationSource{FileSystem: embeddedFiles}
+	var opened []*sql.DB
+	var config string
+	opts := Options{
+		Migrator: &migrasql.Migrator{Source: source},
+		Flags:    func(fs *flag.FlagSet) { fs.StringVar(&config, "config", "", "configuration `file`") },
+		OpenDB: func(context.Context) (*sql.DB, error) {
+			switch config {
+			case "app.yml":
+				db := sql.OpenDB(unreachable{})
+				opened = append(opened, db)
+				return db, nil
+			case "none.yml":
+				return nil, nil
+			default:
+				return nil, fmt.Errorf("config is %q", config)
+			}
+		},
+	}
+
+	dir := t.TempDir()
+	for _, args := range [][]string{{"help"}, {"help", "up"}, {"version"}, {"validate"}, {"new", "-dir", dir, "x"}, {"up", "-h"}, {"sideways"}, {"-url", "postgres://h/db", "up"}} {
+		run(t, opts, nil, args...)
+	}
+	if len(opened) != 0 {
+		t.Errorf("OpenDB opened %d databases for commands which need none", len(opened))
+	}
+
+	for _, args := range [][]string{{"-config", "app.yml", "status"}, {"status", "-config", "app.yml"}} {
+		got := run(t, opts, nil, args...)
+		if got.code != ExitError || !strings.Contains(got.stderr, errNoConnection.Error()) {
+			t.Errorf("Run(%q) = %d %q, want the database from OpenDB used", args, got.code, got.stderr)
+		}
+	}
+	if len(opened) != 2 {
+		t.Fatalf("OpenDB opened %d databases, want 2", len(opened))
+	}
+	for _, db := range opened {
+		checkClosed(t, db)
+	}
+
+	errorCases := []struct {
+		args []string
+		want string
+	}{
+		{args: []string{"status"}, want: `migrasql status: open the database: config is ""`},
+		{args: []string{"-config", "none.yml", "status"}, want: "migrasql status: open the database: OpenDB returned no database"},
+	}
+	for _, tt := range errorCases {
+		if got := run(t, opts, nil, tt.args...); got.code != ExitError || !strings.Contains(got.stderr, tt.want) {
+			t.Errorf("Run(%q) = %d %q, want %q", tt.args, got.code, got.stderr, tt.want)
+		}
+	}
+
+	appDB := unreachableDB(t)
+	both := opts
+	both.Migrator = &migrasql.Migrator{DB: appDB, Source: source}
+	if got := run(t, both, nil, "-config", "app.yml", "status"); got.code != ExitError || len(opened) != 2 {
+		t.Errorf("status with Migrator.DB and OpenDB = %d %q, opened %d, want Migrator.DB used", got.code, got.stderr, len(opened))
+	}
+	checkOpen(t, appDB)
+}
+
+// TestProgramFlags checks that the program's own flags work before and after
+// the command, and are listed in help with their defaults, never with a value
+// given on the command line, which can hold secrets.
+func TestProgramFlags(t *testing.T) {
+	const secret = "hunter2"
+	var address string
+	opts := Options{Flags: func(fs *flag.FlagSet) {
+		fs.StringVar(&address, "database.address", "localhost:5432", "database `address`")
+	}}
+	const listed = "  -database.address address\n    \tdatabase address (default \"localhost:5432\")\n"
+
+	got := run(t, opts, nil, "-database.address", "root:"+secret+"@db", "help", "up")
+	if got.code != ExitOK || !strings.Contains(got.stdout, "Global flags, which may also come before the command:\n") || !strings.Contains(got.stdout, listed) || strings.Contains(got.stdout+got.stderr, secret) {
+		t.Errorf("help up = %d, want the flag listed without the value given\nstdout: %s\nstderr: %s", got.code, got.stdout, got.stderr)
+	}
+	if got := run(t, opts, nil, "help"); !strings.Contains(got.stdout, listed) {
+		t.Errorf("help doesn't list the program's flag\n%s", got.stdout)
+	}
+
+	for _, args := range [][]string{{"-database.address", "db:5432", "up"}, {"up", "-database.address", "db:5432"}} {
+		got := run(t, opts, nil, args...)
+		if got.code != ExitError || !strings.Contains(got.stderr, "no database URL") || address != "db:5432" {
+			t.Errorf("Run(%q) = %d %q, address %q, want db:5432", args, got.code, got.stderr, address)
+		}
+	}
 }

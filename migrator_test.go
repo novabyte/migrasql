@@ -230,7 +230,7 @@ func TestMigratorPlan(t *testing.T) {
 			applied:      []string{"0001_a", "0009_gone"},
 			allowMissing: true,
 			direction:    Down,
-			wantErr:      `applied migration "0009_gone" is not in the source, so it can't be rolled back; restore its file, or remove its record with Mark`,
+			wantErr:      `applied migration "0009_gone" is not in the source, so it can't be rolled back; restore its file or run the release which has it, or remove its record with Mark`,
 			wantIs:       ErrMissing,
 		}, {
 			name:         "mark down removes a missing migration",

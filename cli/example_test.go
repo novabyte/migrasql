@@ -6,49 +6,56 @@ package cli_test
 import (
 	"context"
 	"database/sql"
+	"flag"
 	"io/fs"
 	"log"
 	"os"
-	"os/signal"
-	"syscall"
 
 	"github.com/novabyte/migrasql"
 	"github.com/novabyte/migrasql/cli"
 )
 
 // An application server can run its own migrations as a subcommand, such as
-// "app migrate up", with the database and settings it already has. The
+// "app migrate up", with the migrations and database it already has. The
 // migrations are usually embedded in the program:
 //
 //	//go:embed migrations/*.sql
 //	var migrations embed.FS
+//
+// This application reads its database from a configuration file, which a
+// -config flag names. OpenDB opens it only for the commands which need it, so
+// "app migrate help" works without a database.
 func Example_subcommand() {
-	var db *sql.DB       // the application's database, from sql.Open
-	var migrations fs.FS // the embedded migrations
+	var migrations fs.FS                                  // the embedded migrations
+	var openConfigured func(file string) (*sql.DB, error) // opens the database the configuration names
 	migrator := &migrasql.Migrator{
-		DB:     db,
 		Source: &migrasql.FSMigrationSource{FileSystem: migrations, RootDir: "migrations"},
 		Lock:   migrasql.PostgresLock,
 		Table:  "app_migrations",
 	}
 
+	configFile := "app.yml"
 	if len(os.Args) > 1 && os.Args[1] == "migrate" {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		// After the first signal, which stops the command, a second one
-		// ends the program at once.
-		context.AfterFunc(ctx, stop)
-		code := cli.Run(ctx, os.Args[2:], cli.Options{
+		cli.Main(cli.Options{
 			Name:     "app migrate",
+			Args:     os.Args[2:],
 			Migrator: migrator,
+			Flags: func(flags *flag.FlagSet) {
+				flags.StringVar(&configFile, "config", configFile, "configuration `file`")
+			},
+			OpenDB: func(context.Context) (*sql.DB, error) { return openConfigured(configFile) },
 			// Where "app migrate new" adds files, relative to the module
 			// root, so they are embedded on the next build.
 			Dir: "cmd/app/migrations",
 		})
-		stop()
-		os.Exit(code)
 	}
 
 	// Otherwise serve, after applying any pending migrations.
+	db, err := openConfigured(configFile)
+	if err != nil {
+		log.Fatal(err)
+	}
+	migrator.DB = db
 	if _, err := migrator.Exec(context.Background(), migrasql.Up, migrasql.ExecOptions{}); err != nil {
 		log.Fatal(err)
 	}

@@ -14,9 +14,12 @@ import (
 
 // LockFunc waits until it holds the lock for a history table, then returns a
 // function which releases it. The lock keeps other Migrators which use the
-// same table from running at the same time. It must belong to the session of
-// conn, so that closing the connection releases it. schema is empty when
-// Migrator.Schema is empty. unlock must not be nil when err is nil.
+// same table from running at the same time. It should belong to the session
+// of conn, so that closing the connection releases it. A lock held on another
+// connection, as in the CockroachDB example, is released only by unlock or by
+// closing that connection. A LockFunc may also prepare conn for the call, such
+// as by changing a session setting which unlock restores. schema is empty
+// when Migrator.Schema is empty. unlock must not be nil when err is nil.
 //
 // The Migrator calls unlock when the call ends, with a context which is not
 // canceled with the call's but times out after 30 seconds. If locking or
@@ -38,8 +41,8 @@ var (
 //
 // The lock needs one server session for the whole call, so don't connect
 // through a pooler in transaction mode, such as PgBouncer with
-// pool_mode=transaction. CockroachDB accepts the advisory lock functions but
-// doesn't lock, so PostgresLock gives no protection there.
+// pool_mode=transaction. CockroachDB has no pg_advisory_lock, so PostgresLock
+// fails there.
 func PostgresLock(ctx context.Context, conn *sql.Conn, schema, table string) (func(context.Context) error, error) {
 	if schema == "" {
 		// NULL when no schema in the search_path exists.
@@ -106,9 +109,10 @@ func MySQLLock(ctx context.Context, conn *sql.Conn, schema, table string) (func(
 // PostgresLock when version() reports PostgreSQL, like MySQLLock on MySQL and
 // MariaDB, and not at all on SQLite, which has no lock that outlasts a
 // transaction. It suits a program which takes its database from its
-// configuration, and so can't know which one it has. Any other database,
-// including CockroachDB, is an error, so choose a lock yourself for it.
-// Asking costs one more query on each call, or two on SQLite.
+// configuration, and so can't know which one it has. Any other database is an
+// error, so choose a lock yourself for it. That includes CockroachDB, which
+// has no lock that lasts for a session. Asking costs one more query on each
+// call, or two on SQLite.
 func AutoLock(ctx context.Context, conn *sql.Conn, schema, table string) (func(context.Context) error, error) {
 	lock, err := detectLock(ctx, conn)
 	if err != nil {
@@ -126,6 +130,9 @@ func detectLock(ctx context.Context, conn *sql.Conn) (LockFunc, error) {
 	if err == nil {
 		if lock := lockForVersion(version); lock != nil {
 			return lock, nil
+		}
+		if strings.HasPrefix(version, "CockroachDB ") {
+			return nil, errors.New("cannot lock CockroachDB, it has no lock which lasts for a session; use no lock and one migrator at a time, or a LockFunc of your own")
 		}
 		return nil, fmt.Errorf("cannot choose a lock for this database, version() is %q; use PostgresLock or MySQLLock, or no lock and one migrator at a time", version)
 	}
@@ -145,8 +152,8 @@ func detectLock(ctx context.Context, conn *sql.Conn) (LockFunc, error) {
 // version, or nil if it is not known. PostgreSQL and its derivatives, such as
 // YugabyteDB, start with "PostgreSQL". MySQL and its derivatives, such as
 // MariaDB and Percona, start with the version number. CockroachDB starts with
-// "CockroachDB" and is not known, because its advisory lock functions don't
-// lock.
+// "CockroachDB" and is not known, because it has no lock which lasts for a
+// session.
 func lockForVersion(version string) LockFunc {
 	switch {
 	case strings.HasPrefix(version, "PostgreSQL "):

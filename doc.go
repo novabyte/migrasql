@@ -120,9 +120,9 @@
 //
 //   - An applied migration which is not in the source, such as one whose
 //     file was deleted or which a newer release applied, is an error wrapping
-//     [ErrMissing], unless Migrator.AllowMissing is set. Exec with Down still
-//     fails if it has to roll one back, while Mark with Down removes its
-//     record.
+//     [ErrMissing], unless Migrator.AllowMissing is set, which allows both.
+//     Exec with Down still fails if it has to roll one back, while Mark with
+//     Down removes its record.
 //   - A pending migration whose ID sorts before an applied one, as after
 //     merging two branches which both add migrations, is an error wrapping
 //     [ErrOutOfOrder], unless Migrator.AllowOutOfOrder is set. Down doesn't
@@ -141,7 +141,8 @@
 // stops; the migrations before it stay applied. MySQL and MariaDB commit each
 // DDL statement as it runs, so on them a failed migration can leave its
 // earlier DDL statements applied, even in a transaction. Keep each migration
-// to one DDL statement where you can.
+// to one DDL statement where you can. CockroachDB does the same by default;
+// see CockroachDB for the setting which stops it.
 //
 // Put statements which can't run inside a transaction in a migration of
 // their own, with notransaction on its directive. Such a section has no
@@ -261,9 +262,11 @@
 // pool such as PgBouncer with pool_mode=transaction, Supabase's port 6543 or
 // Neon's "-pooler" host.
 //
-// A [LockFunc] of your own must take a lock which belongs to the session of
+// A [LockFunc] of your own should take a lock which belongs to the session of
 // the connection it is given, so that closing the connection releases it,
-// and return a function which releases it.
+// and return a function which releases it. It may also prepare the
+// connection, such as by changing a session setting which that function
+// restores.
 //
 // # Errors
 //
@@ -291,6 +294,21 @@
 // duration. Events from Mark have Marked set. OnEvent runs on the goroutine
 // which made the call and, apart from EventLockWaiting, while the lock is
 // held, so it should return quickly.
+//
+// EventLockWaiting comes on every call with a Lock, even when no other
+// Migrator holds the lock. To report only a wait which lasts, start a timer
+// on it, and stop the timer on EventLocked and when the call returns, since a
+// lock which fails reports no EventLocked:
+//
+//	var waiting *time.Timer
+//	migrator.OnEvent = func(event migrasql.Event) {
+//		switch event.Kind {
+//		case migrasql.EventLockWaiting:
+//			waiting = time.AfterFunc(time.Second, func() { log.Print("waiting for another migrator") })
+//		case migrasql.EventLocked:
+//			waiting.Stop()
+//		}
+//	}
 //
 // [LogEvents] logs each event with log/slog:
 //
@@ -338,7 +356,9 @@
 //	}
 //
 // A migration without Down statements fails the rollback with ErrNoDown,
-// unless AllowNoDown is set. For an in-memory SQLite database, call
+// unless AllowNoDown is set. If the first migration has none on purpose,
+// such as one which creates the whole schema, roll back to it instead, with
+// ExecOptions.Target set to its ID. For an in-memory SQLite database, call
 // db.SetMaxOpenConns(1) so that every query reaches the same database, and
 // set ReuseConnection.
 //
@@ -381,10 +401,26 @@
 // that, add default_query_exec_mode=simple_protocol to the URL.
 //
 // Amazon RDS and Aurora, Cloud SQL, AlloyDB, Neon, Supabase, TimescaleDB and
-// Citus behave like PostgreSQL. CockroachDB accepts pg_advisory_lock but
-// doesn't lock, and AutoLock fails on it, so leave Migrator.Lock nil and run
-// one migrator at a time. YugabyteDB needs a version with advisory locks
+// Citus behave like PostgreSQL. YugabyteDB needs a version with advisory locks
 // turned on. Amazon Redshift and Aurora DSQL are not supported.
+//
+// # CockroachDB
+//
+// CockroachDB has no lock which lasts for a session: it has no
+// pg_advisory_lock, and its pg_try_advisory_lock always succeeds without
+// locking. So PostgresLock fails on it and AutoLock refuses it. Leave
+// Migrator.Lock nil and run one migrator at a time, or use a LockFunc of your
+// own. CockroachDB v26.3 and later have transaction-level advisory locks, in
+// preview, which a LockFunc can hold for the whole call in a transaction on a
+// second connection, as in the CockroachDB example of LockFunc.
+//
+// Since v25.2, CockroachDB commits the open transaction before each DDL
+// statement, unless the session setting autocommit_before_ddl is off. So by
+// default a migration which fails part way leaves its earlier statements
+// applied but not recorded, and applying it again fails. Turn the setting
+// off, with the pgx driver in the database URL, as in
+// postgres://root@localhost:26257/app?autocommit_before_ddl=off, or in a
+// LockFunc which sets it for the call and resets it when it unlocks.
 //
 // # MySQL and MariaDB
 //

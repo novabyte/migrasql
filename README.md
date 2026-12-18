@@ -238,18 +238,14 @@ func main() {
     }
 
     if len(os.Args) > 1 && os.Args[1] == "migrate" {
-        ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-        context.AfterFunc(ctx, stop) // a second signal ends the program at once
-        code := cli.Run(ctx, os.Args[2:], cli.Options{Name: "app migrate", Migrator: migrator, Dir: "cmd/app/migrations"})
-        stop()
-        os.Exit(code)
+        cli.Main(cli.Options{Name: "app migrate", Args: os.Args[2:], Migrator: migrator, Dir: "cmd/app/migrations"})
     }
 
     // Start the application.
 }
 ```
 
-The commands use the application's database, table, schema, and lock, unless a flag changes them, and never close the database. `Dir` is where `app migrate new` adds files, so set it to the directory you embed.
+The commands use the application's database and lock, and never close the database. Flags that would choose another database, or change a table, schema, or lock the `Migrator` sets, are left out. `Dir` is where `app migrate new` adds files, so set it to the directory you embed. If the application connects eagerly or reads its database from its own configuration, set `OpenDB` instead of the Migrator's `DB`, and `Flags` for options such as `-config`: only the commands that need a database open it.
 
 ### Other Databases
 
@@ -295,7 +291,7 @@ DATABASE_URL='mysql://app@localhost:3306/app' go tool migrate up
   ```
 
 * **Edited migrations** - With `-reject-changed`, `up`, `down`, `redo`, `reset`, and `-dry-run` fail before running anything, and `status` exits with status 1 after its output. To keep an intended edit, record its new checksum as [Changed Migrations](https://pkg.go.dev/github.com/novabyte/migrasql#hdr-Changed_Migrations) explains.
-* **Locks** - A lock needs one database session for the whole command, so don't connect through a pooler in transaction mode. `-timeout` limits a command, including its wait for the lock.
+* **Locks** - A lock needs one database session for the whole command, so don't connect through a pooler in transaction mode. `-timeout` limits a command, including its wait for the lock. CockroachDB has no session lock, so use `-lock none` and one migrator at a time, and add `autocommit_before_ddl=off` to its URL so that a failed migration rolls back as a whole.
 * **Exit status** - 0 on success, 1 on failure, 2 for an invalid command line, and 130 or 143 when Ctrl-C or SIGTERM stopped a command. A stopped command still releases the lock. A second Ctrl-C ends the program at once.
 * **Secrets** - Errors never include the database URL. Prefer an environment variable to `-url`, which shows up in process listings and shell history. Progress output shows SQL, which can hold secrets, only with `-v`.
 * **Read replicas** - `status` and `-dry-run` only read the history table, so they work on a read replica.
