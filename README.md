@@ -186,6 +186,8 @@ Some commands have their own flags:
 | `status` | `-json` |
 | `reset` | `-yes`, which it requires because it rolls back every migration |
 
+An explicit `-n` must be 1 or more.
+
 **Stopping.** Ctrl-C or SIGTERM stops the command and still releases the lock, which can take up to 30 seconds if the database stops responding. A second Ctrl-C ends the program at once, and the database releases the lock when the connection closes.
 
 **Exit status.** 0 on success, 1 on failure, 2 for an invalid command line, and 130 or 143 when Ctrl-C or SIGTERM stopped a command.
