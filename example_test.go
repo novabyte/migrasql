@@ -14,7 +14,7 @@ import (
 	"github.com/novabyte/migrasql"
 )
 
-// The program must import a database/sql driver, for example
+// The program must import a database/sql driver, such as
 // _ "github.com/jackc/pgx/v5/stdlib" for PostgreSQL.
 func ExampleMigrator_Exec() {
 	db, err := sql.Open("pgx", "postgres://app@localhost/app")
@@ -36,6 +36,8 @@ func ExampleMigrator_Exec() {
 	log.Printf("applied %d migrations", len(applied))
 }
 
+// Status lists every migration with its state, and whether it was edited
+// after it was applied.
 func ExampleMigrator_Status() {
 	var db *sql.DB // open with sql.Open and a registered driver
 
@@ -49,8 +51,8 @@ func ExampleMigrator_Status() {
 	}
 }
 
-// Mark records migrations as applied without running them, for a database
-// whose schema was created before it used migrasql.
+// Mark records migrations as applied without running them, to adopt a
+// database whose schema was created before it used migrasql.
 func ExampleMigrator_Mark() {
 	var db *sql.DB // open with sql.Open and a registered driver
 
@@ -61,7 +63,8 @@ func ExampleMigrator_Mark() {
 	}
 }
 
-// Migrations embedded in the program with an embed.FS work the same way:
+// FSMigrationSource reads any fs.FS. This example uses an fstest.MapFS;
+// migrations embedded in the program work the same way:
 //
 //	//go:embed migrations/*.sql
 //	var migrations embed.FS

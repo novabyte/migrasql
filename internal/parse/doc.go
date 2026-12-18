@@ -2,11 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /*
-Package parse contains parser tooling to parse SQL statements and comments to
-extract specific sequences of statements.
+Package parse splits SQL source into statements, and reads the "+migrate"
+directives in its comments, which divide a migration into sections.
 
-This package is internal because its unclear how useful this package is to
-potential consumers; its primary purpose is to parse SQL statements with
-comments which act as markers for schema migrations.
+The package is internal because its only purpose is to read migration files,
+and it is unclear whether it is useful elsewhere.
 */
 package parse

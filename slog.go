@@ -9,17 +9,18 @@ import (
 )
 
 // LogEvents returns a function for Migrator.OnEvent which logs each Event to
-// logger, or to slog.Default() when logger is nil.
+// logger, or to slog.Default() if logger is nil.
 //
-// Migrations which start and complete are logged at slog.LevelInfo, changed
-// migrations at slog.LevelWarn and failed migrations at slog.LevelError with
-// the error. Statements and waits for the lock are logged at slog.LevelDebug.
-// Only the statement records include SQL text, which can contain secrets such
-// as passwords, so only enable the debug level where that is acceptable.
+// Started and completed migrations are logged at slog.LevelInfo, changed
+// migrations at slog.LevelWarn, and failed migrations at slog.LevelError,
+// with the error. Statements and lock waits are logged at slog.LevelDebug.
+// Only the statement records include SQL, which can contain secrets such as
+// passwords, so enable the debug level only where that is acceptable.
 //
-// The records have the attributes "migration", "direction" and "marked" for
-// events about a migration, "duration" when the event has one, "error" for a
-// failure, and "statement", "statements", "line" and "sql" for a statement.
+// Records about a migration have the attributes "migration", "direction" and
+// "marked". Records also have "duration" when the event has one, "error" for
+// a failure, and "statement", "statements", "line" (when known) and "sql" for
+// a statement.
 func LogEvents(logger *slog.Logger) func(Event) {
 	if logger == nil {
 		logger = slog.Default()

@@ -2,7 +2,7 @@ version: "3"
 
 tasks:
     default:
-        desc: "Format check, vet, lint and test every Go module."
+        desc: "Check formatting, then vet, lint and test every module."
         cmds:
         -   task: fmt
         -   task: vet
@@ -13,7 +13,7 @@ tasks:
             msg: 'Go compiler must be installed, and on the system path.'
 
     fmt:
-        desc: "Report Go files which need gofmt."
+        desc: "List Go files which need gofmt."
         cmds:
         - test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
         preconditions:
@@ -21,7 +21,7 @@ tasks:
             msg: 'Go compiler must be installed, and on the system path.'
 
     vet:
-        desc: "Vet the library, tests, and CMD modules."
+        desc: "Vet every module."
         cmds:
         - go vet ./...
         - cd tests && go vet ./...
@@ -31,7 +31,7 @@ tasks:
             msg: 'Go compiler must be installed, and on the system path.'
 
     lint:
-        desc: "Run staticcheck on the library, tests, and CMD modules."
+        desc: "Run staticcheck on every module."
         cmds:
         - go tool -modfile=tests/go.mod staticcheck ./...
         - cd tests && go tool staticcheck ./...
@@ -41,7 +41,7 @@ tasks:
             msg: 'Go compiler must be installed, and on the system path.'
 
     vulncheck:
-        desc: "Run govulncheck on the library, tests, and CMD modules (needs network access)."
+        desc: "Check every module for known vulnerabilities (needs network access)."
         cmds:
         - go tool -modfile=tests/go.mod govulncheck ./...
         - cd tests && go test -c -o ../bin/tests.test . && go tool govulncheck -mode binary ../bin/tests.test
@@ -51,7 +51,7 @@ tasks:
             msg: 'Go compiler must be installed, and on the system path.'
 
     test:
-        desc: "Run library, mocked, and database tests (set MIGRASQL_TEST_POSTGRES_URL or MIGRASQL_TEST_MYSQL_DSN for real databases)"
+        desc: "Run the library, mocked and SQLite tests, and PostgreSQL or MySQL tests when MIGRASQL_TEST_POSTGRES_URL or MIGRASQL_TEST_MYSQL_DSN is set."
         cmds:
         - go test -race -timeout 5m ./...
         - cd tests && go test -race -timeout 5m ./...
@@ -60,7 +60,7 @@ tasks:
             msg: 'Go compiler must be installed, and on the system path.'
 
     fuzz:
-        desc: "Fuzz the SQL parser."
+        desc: "Fuzz the SQL parser for FUZZTIME (default 30s), such as task fuzz FUZZTIME=2m."
         cmds:
         - go test -run '^$' -fuzz FuzzParse -fuzztime {{ .FUZZTIME }} ./internal/parse
         preconditions:
@@ -70,7 +70,7 @@ tasks:
             FUZZTIME: '{{ .FUZZTIME | default "30s" }}'
 
     build:
-        desc: "Build the migrasql command."
+        desc: "Build the migrasql command into bin/."
         cmds:
         - go build -o ../../bin/migrasql .
         dir: 'cmd/migrasql'
