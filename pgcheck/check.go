@@ -12,12 +12,12 @@ import (
 	"github.com/novabyte/migrasql/internal/parse"
 )
 
-// Warning is a likely problem with a statement in a migration, found by Check
-// without a database.
+// Warning is a likely problem with a statement in a migration, which Check
+// reports.
 type Warning struct {
 	// ID is the ID of the migration.
 	ID string
-	// Direction is the section of the migration the statement is in.
+	// Direction is the section which holds the statement.
 	Direction migrasql.MigrationDirection
 	// Statement is the position of the statement in its section, counting
 	// from 1.
@@ -31,7 +31,7 @@ type Warning struct {
 	Message string
 }
 
-// String returns the warning as one line of text, without its SQL.
+// String returns the warning on one line, without its SQL.
 func (w Warning) String() string {
 	location := fmt.Sprintf("statement %d", w.Statement)
 	if w.Line > 0 {
@@ -40,13 +40,12 @@ func (w Warning) String() string {
 	return fmt.Sprintf("%s %s %s: %s", w.ID, w.Direction, location, w.Message)
 }
 
-// Check reports statements which PostgreSQL refuses to run inside a
+// Check reports each statement which PostgreSQL refuses to run inside a
 // transaction block, such as CREATE INDEX CONCURRENTLY or VACUUM, in a section
-// of a migration which runs in a transaction, so the migration would fail when
-// it is applied or rolled back. Adding notransaction to the section's
-// directive fixes each one. Warnings are returned in the order of migrations,
-// with Up before Down. Call it in a test to catch these before a migration
-// reaches a database:
+// which runs in a transaction. Such a migration fails when it is applied or
+// rolled back, and adding notransaction to the section's directive fixes it.
+// Warnings follow the order of migrations, with Up before Down, and nil
+// migrations are skipped. Call Check in a test:
 //
 //	migrations, err := source.Load(t.Context())
 //	...
@@ -55,9 +54,9 @@ func (w Warning) String() string {
 //	}
 //
 // Statements are recognized by their keywords, so the check is not
-// exhaustive: it cannot see statements run by a DO block or a function, or
-// ones which are only refused for some objects, such as REINDEX TABLE of a
-// partitioned table.
+// exhaustive: it can't see statements run by a DO block or a function, or
+// ones refused only for some objects, such as REINDEX TABLE of a partitioned
+// table.
 func Check(migrations []*migrasql.Migration) []Warning {
 	var warnings []Warning
 	for _, migration := range migrations {
@@ -143,6 +142,14 @@ func noTransactionCommand(statement string) string {
 			return "ALTER SYSTEM"
 		case at(1, "DATABASE") && at(3, "SET", "TABLESPACE"):
 			return "ALTER DATABASE ... SET TABLESPACE"
+		case at(1, "SUBSCRIPTION") && at(3, "REFRESH", "PUBLICATION"):
+			return "ALTER SUBSCRIPTION ... REFRESH PUBLICATION"
+		case at(1, "SUBSCRIPTION") && (at(3, "SET", "PUBLICATION") || at(3, "ADD", "PUBLICATION") || at(3, "DROP", "PUBLICATION")):
+			// These refresh the subscription unless refresh = false.
+			if optionFalse(all, "REFRESH") {
+				return ""
+			}
+			return "ALTER SUBSCRIPTION ... " + top[3] + " PUBLICATION with refresh"
 		case at(1, "TABLE"):
 			// ALTER TABLE [IF EXISTS] name DETACH PARTITION partition CONCURRENTLY,
 			// where the names may be schema qualified.
@@ -170,8 +177,36 @@ func noTransactionCommand(statement string) string {
 		if !slices.ContainsFunc(top[1:], func(word string) bool { return word != "VERBOSE" }) {
 			return "CLUSTER without a table name"
 		}
+	case "DISCARD":
+		if at(1, "ALL") {
+			return "DISCARD ALL"
+		}
+	case "REPACK":
+		// PostgreSQL 19: REPACK [(option, ...)] [table [USING INDEX [index]]].
+		switch {
+		case option(all, "CONCURRENTLY"):
+			return "REPACK (CONCURRENTLY)"
+		case option(all, "ANALYZE"):
+			return "REPACK (ANALYZE)"
+		case len(top) == 1 || top[1] == "USING":
+			return "REPACK without a table name"
+		}
 	}
 	return ""
+}
+
+// option reports whether the options in parentheses right after the command
+// in words, as in REPACK (CONCURRENTLY, VERBOSE), turn on the option name.
+func option(words []string, name string) bool {
+	if len(words) < 2 || words[1] != "(" {
+		return false
+	}
+	for i := 2; i < len(words) && words[i] != ")"; i++ {
+		if words[i] == name {
+			return i+1 >= len(words) || !isFalse(words[i+1])
+		}
+	}
+	return false
 }
 
 // statementWords returns the tokens of a SQL statement, without comments, as

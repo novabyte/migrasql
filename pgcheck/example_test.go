@@ -13,8 +13,8 @@ import (
 	"github.com/novabyte/migrasql/pgcheck"
 )
 
-// Check finds statements which PostgreSQL won't run in a transaction, so a
-// test can report them before a migration reaches a database.
+// Check finds statements which PostgreSQL won't run inside a transaction, so
+// that a test can report them before a migration reaches a database.
 func ExampleCheck() {
 	files := fstest.MapFS{
 		"001_users.sql":       {Data: []byte("-- +migrate Up\nCREATE TABLE users (id bigint PRIMARY KEY, email text);\n")},

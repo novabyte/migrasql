@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /*
-Package pgcheck checks migrations, without a database, for statements which
-PostgreSQL refuses to run inside a transaction block, such as CREATE INDEX
-CONCURRENTLY. Call Check in a test so that these are reported before a
-migration reaches a database, where it would fail.
+Package pgcheck finds statements in migrations which PostgreSQL refuses to run
+inside a transaction block, such as CREATE INDEX CONCURRENTLY. It needs no
+database, so call Check in a test to catch them before a migration fails on a
+database.
 */
 package pgcheck
