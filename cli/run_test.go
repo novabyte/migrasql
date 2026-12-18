@@ -75,6 +75,7 @@ func TestRun(t *testing.T) {
 		{name: "flag after the name", opts: fixedTime, args: []string{"new", "add_users", "-dir", dir}, want: "created " + filepath.Join(dir, "20260312113045_add_users.sql")},
 		{name: "name after --", opts: fixedTime, args: []string{"new", "-dir", dir, "--", "-add_tags"}, want: "created " + filepath.Join(dir, "20260312113045_add_tags.sql")},
 		{name: "flag between names", args: []string{"new", "a", "-v", "b"}, wantCode: ExitUsage, want: "want one NAME argument"},
+		{name: "name too long for an ID", opts: fixedTime, args: []string{"new", "-dir", dir, strings.Repeat("a", 180)}, wantCode: ExitUsage, want: "is 199 characters, the limit is 191"},
 		{name: "unknown flag after the name", args: []string{"new", "a", "-x"}, wantCode: ExitUsage, want: "flag provided but not defined: -x"},
 		{name: "library error", opts: Options{Migrator: app, Name: "app migrate"}, args: []string{"status"}, wantCode: ExitError, want: "app migrate status: test database has no connections"},
 		{name: "library error in json", opts: Options{Migrator: app}, args: []string{"-log-format", "json", "status"}, wantCode: ExitError, want: `"error":"test database has no connections"`},

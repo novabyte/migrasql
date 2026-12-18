@@ -29,10 +29,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
+	"unicode/utf8"
 
 	"github.com/novabyte/migrasql"
 	"github.com/novabyte/migrasql/pgcheck"
@@ -976,7 +978,7 @@ const migrationTemplate = `-- +migrate Up
 var nameSeparators = regexp.MustCompile(`[^a-z0-9]+`)
 
 func (r *runner) newCommand(*flag.FlagSet) func(context.Context, []string) error {
-	return func(_ context.Context, args []string) error {
+	return func(ctx context.Context, args []string) error {
 		if len(args) != 1 {
 			return usagef("want one NAME argument")
 		}
@@ -985,6 +987,12 @@ func (r *runner) newCommand(*flag.FlagSet) func(context.Context, []string) error
 			return usagef("name %q has no letters or digits", args[0])
 		}
 		file := r.now().UTC().Format("20060102150405") + "_" + name + ".sql"
+		// Check the ID by the library's rules, so that a name which is too
+		// long fails here rather than in every later command.
+		check := &migrasql.MemoryMigrationSource{Migrations: []*migrasql.Migration{{ID: file}}}
+		if _, err := check.Load(ctx); err != nil {
+			return usagef("%s", errorMessage(err))
+		}
 		if err := os.MkdirAll(r.cfg.dir, 0o755); err != nil {
 			return err
 		}
@@ -1030,21 +1038,35 @@ func (r *runner) validateCommand(*flag.FlagSet) func(context.Context, []string) 
 		for _, warning := range warnings {
 			fmt.Fprintf(r.stderr, "warning: %s: %s\n", warning, abbreviate(warning.SQL))
 		}
-		fmt.Fprintf(r.stdout, "%d migrations are valid", len(migrations))
+		fmt.Fprint(r.stdout, countOf(len(migrations), "migration is valid", "migrations are valid"))
 		if len(warnings) > 0 {
-			fmt.Fprintf(r.stdout, ", with %d warnings", len(warnings))
+			fmt.Fprint(r.stdout, ", with "+countOf(len(warnings), "warning", "warnings"))
 		}
 		fmt.Fprintln(r.stdout)
 		return nil
 	}
 }
 
+// countOf returns n followed by the singular or the plural text.
+func countOf(n int, singular, plural string) string {
+	if n == 1 {
+		return "1 " + singular
+	}
+	return strconv.Itoa(n) + " " + plural
+}
+
+// abbreviate shortens a statement for one line of output, cutting it at the
+// start of a character so that a multi-byte one is not split.
 func abbreviate(statement string) string {
 	const limit = 60
 	if len(statement) <= limit {
 		return statement
 	}
-	return statement[:limit] + "..."
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(statement[cut]) {
+		cut--
+	}
+	return statement[:cut] + "..."
 }
 
 func (r *runner) versionCommand(*flag.FlagSet) func(context.Context, []string) error {
