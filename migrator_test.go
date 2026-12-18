@@ -634,6 +634,7 @@ func TestString(t *testing.T) {
 		{name: "missing", value: Missing, want: "missing"},
 		{name: "unknown state", value: MigrationState(-1), want: "MigrationState(-1)"},
 		{name: "lock waiting", value: EventLockWaiting, want: "lock waiting"},
+		{name: "missing event", value: EventMissing, want: "missing"},
 		{name: "unknown event kind", value: EventKind(99), want: "EventKind(99)"},
 	}
 	for _, tt := range cases {

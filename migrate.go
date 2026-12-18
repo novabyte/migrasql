@@ -255,8 +255,9 @@ func parseMigration(id, input string) (*Migration, error) {
 	var (
 		current      *[]string
 		currentLines *[]int
-		upEnd        int // the offset after the Up directive
-		downStart    int // the offset of the Down directive
+		section      parse.Directive // the directive of the current section
+		upEnd        int             // the offset after the Up directive
+		downStart    int             // the offset of the Down directive
 	)
 	directiveLines := make(map[string]int, 2)
 	for _, statement := range statements {
@@ -270,6 +271,7 @@ func parseMigration(id, input string) (*Migration, error) {
 				return nil, fmt.Errorf("migrasql: %s: duplicate %q directive on line %d, first seen on line %d", id, directive.Name, comment.Line, line)
 			}
 			directiveLines[directive.Name] = comment.Line
+			section = directive
 			switch directive.Name {
 			case "Up":
 				migration.NoTransactionUp = directive.NoTransaction
@@ -295,6 +297,9 @@ func parseMigration(id, input string) (*Migration, error) {
 		}
 		if current == nil {
 			return nil, fmt.Errorf("migrasql: %s: statement on line %d is before any \"+migrate Up\" or \"+migrate Down\" directive", id, statement.Tokens[0].Line)
+		}
+		if word, ok := parse.TransactionControl(statement.Tokens); ok && !section.NoTransaction {
+			return nil, fmt.Errorf("migrasql: %s: %s on line %d begins or ends a transaction, but the section runs in one already; remove it, and if the section can't run in one transaction, add notransaction to its \"+migrate %s\" directive", id, word, statement.Tokens[0].Line, section.Name)
 		}
 		*current = append(*current, statement.Body())
 		*currentLines = append(*currentLines, statement.Tokens[0].Line)

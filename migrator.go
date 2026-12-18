@@ -10,6 +10,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -85,16 +86,16 @@ type Migrator struct {
 	// wrapping ErrOutOfOrder.
 	AllowOutOfOrder bool
 	// AllowMissing, if true, lets Up and Down run when the history table
-	// has applied migrations which the source doesn't have. Otherwise they
-	// return an error wrapping ErrMissing. Exec with Down still fails if it
-	// has to roll one back, while Mark with Down removes its record.
+	// has applied migrations which the source doesn't have, and Exec and
+	// Mark report each of them as EventMissing. Otherwise they return an
+	// error wrapping ErrMissing. Exec with Down still fails if it has to
+	// roll one back, while Mark with Down removes its record.
 	//
 	// A program with built-in migrations sets it so that an older release
 	// still runs on a database which a newer release migrated. It also
 	// ignores a migration whose file was deleted or renamed by mistake. To
-	// tell those apart, compare the IDs of the Missing migrations in Status
-	// with the source's: only a newer release adds IDs which sort after all
-	// of them.
+	// tell those apart, compare the IDs of the missing migrations with the
+	// source's: only a newer release adds IDs which sort after all of them.
 	AllowMissing bool
 	// AllowNoDown, if true, lets Down roll back a migration which has no
 	// Down statements by only removing it from the history table.
@@ -229,6 +230,12 @@ const (
 	// and Duration is how long it took. A failed statement is reported only
 	// by the EventFailed of its migration.
 	EventStatement
+	// EventMissing is reported by Exec and Mark before any migration runs,
+	// for each applied migration which is not in the source, when
+	// AllowMissing lets the call go on: one which a newer release applied,
+	// or whose file was deleted or renamed. Migration has only its ID set.
+	// It is a warning: the call carries on.
+	EventMissing
 )
 
 // String returns the kind in lowercase words, such as "lock waiting", or
@@ -249,6 +256,8 @@ func (k EventKind) String() string {
 		return "locked"
 	case EventStatement:
 		return "statement"
+	case EventMissing:
+		return "missing"
 	default:
 		return fmt.Sprintf("EventKind(%d)", int(k))
 	}
@@ -371,6 +380,13 @@ func (m *Migrator) exec(ctx context.Context, direction MigrationDirection, opts 
 		planned, err := m.plan(s, direction, opts, mark)
 		if err != nil {
 			return err
+		}
+		// plan has refused missing migrations unless AllowMissing is set.
+		// s.migrations is sorted by ID.
+		for _, id := range slices.Sorted(maps.Keys(s.applied)) {
+			if _, ok := slices.BinarySearchFunc(s.migrations, id, func(migration *Migration, id string) int { return strings.Compare(migration.ID, id) }); !ok {
+				m.report(Event{Kind: EventMissing, Direction: direction, Migration: &Migration{ID: id}, Marked: mark})
+			}
 		}
 		for _, migration := range s.migrations {
 			if record, ok := s.applied[migration.ID]; ok && record.changed(migration) {

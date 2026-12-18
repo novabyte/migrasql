@@ -256,6 +256,21 @@ func TestParseMigration(t *testing.T) {
 			name:    "unclosed parenthesis is reported before a later directive",
 			input:   "-- +migrate Up\nCREATE TABLE t (id int;\n-- +migrate Down\nDROP TABLE t;\n",
 			wantErr: "parse: unclosed parenthesis starting on line 2",
+		}, {
+			name:    "commit in a transactional up section",
+			input:   "-- +migrate Up\nALTER TABLE t ADD COLUMN a int;\nCOMMIT;\nBEGIN;\nUPDATE t SET a = 1;\n",
+			wantErr: `COMMIT on line 3 begins or ends a transaction, but the section runs in one already; remove it, and if the section can't run in one transaction, add notransaction to its "+migrate Up" directive`,
+		}, {
+			name:    "begin in a transactional down section",
+			input:   "-- +migrate Up notransaction\nCREATE INDEX CONCURRENTLY i ON t (a);\n-- +migrate Down\nSTART TRANSACTION;\nDROP INDEX i;\n",
+			wantErr: `START TRANSACTION on line 4 begins or ends a transaction, but the section runs in one already; remove it, and if the section can't run in one transaction, add notransaction to its "+migrate Down" directive`,
+		}, {
+			name:     "transactions in a notransaction section",
+			input:    "-- +migrate Up notransaction\nBEGIN;\nCREATE TABLE t (id int);\nCOMMIT;\n-- +migrate Down\nSAVEPOINT s;\nDROP TABLE t;\nROLLBACK TO SAVEPOINT s;\n",
+			wantUp:   []string{"BEGIN", "CREATE TABLE t (id int)", "COMMIT"},
+			wantDown: []string{"SAVEPOINT s", "DROP TABLE t", "ROLLBACK TO SAVEPOINT s"},
+
+			wantNoTransactionUp: true,
 		},
 	}
 

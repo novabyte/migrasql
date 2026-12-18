@@ -4,6 +4,7 @@
 package cli
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -126,5 +127,26 @@ func TestNew(t *testing.T) {
 	got = run(t, opts, nil, "-dir", dir, "new", "!!!")
 	if got.code != ExitUsage {
 		t.Errorf("new with no letters = %d, want usage error", got.code)
+	}
+}
+
+func TestPrintEventWarnings(t *testing.T) {
+	cases := []struct {
+		name  string
+		event migrasql.Event
+		want  string
+	}{
+		{name: "changed", event: migrasql.Event{Kind: migrasql.EventChanged, Migration: &migrasql.Migration{ID: "001_a.sql"}}, want: "warning: 001_a.sql was changed after being applied, its Up section no longer matches the recorded checksum\n"},
+		{name: "missing", event: migrasql.Event{Kind: migrasql.EventMissing, Migration: &migrasql.Migration{ID: "009_newer.sql"}}, want: "warning: applied migration 009_newer.sql is not in the source; a newer release may have applied it, or its file was deleted or renamed\n"},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			r := newRunner(Options{Stdout: &stdout, Stderr: &stderr})
+			r.printEvent(tt.event)
+			if stderr.String() != tt.want || stdout.Len() != 0 {
+				t.Errorf("printEvent() wrote stdout %q, stderr %q, want stderr %q", stdout.String(), stderr.String(), tt.want)
+			}
+		})
 	}
 }

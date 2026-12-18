@@ -149,9 +149,10 @@
 // or sqlite:app.db.
 //
 // CockroachDB takes postgres:// URLs but has no advisory lock, so use it with
-// -lock none and one migrator at a time. Add autocommit_before_ddl=off to its
-// URL, so that a migration which fails is rolled back as a whole; see the notes
-// on CockroachDB in package migrasql.
+// -lock none and one migrator at a time. Add autocommit_before_ddl=off and
+// create_table_with_schema_locked=off to its URL, so that a migration which
+// fails is rolled back as a whole, and a later one can alter the tables; see
+// the notes on CockroachDB in package migrasql.
 //
 // postgres and mysql URLs need the "//" after the scheme. A mysql URL is
 // converted into the driver's data source name format, so percent-encode

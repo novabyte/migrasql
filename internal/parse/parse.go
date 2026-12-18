@@ -311,6 +311,44 @@ func routineBody(tokens []Token) (int, bool) {
 	}
 }
 
+// TransactionControl reports whether tokens are a statement which begins or
+// ends a transaction, BEGIN, START TRANSACTION, COMMIT, END, ROLLBACK or
+// ABORT, and returns its first words in upper case. ROLLBACK TO a savepoint
+// stays in the transaction, COMMIT PREPARED and ROLLBACK PREPARED finish a
+// prepared transaction rather than the current one, and MariaDB's BEGIN NOT
+// ATOMIC starts a block, so they are not counted.
+func TransactionControl(tokens []Token) (string, bool) {
+	c := cursor{tokens: tokens}
+	t, ok := c.next()
+	if !ok || t.Type != Ident {
+		return "", false
+	}
+	word := strings.ToUpper(t.Val)
+	switch word {
+	case "BEGIN":
+		if c.word("NOT") && c.word("ATOMIC") {
+			return "", false
+		}
+		return word, true
+	case "START":
+		if c.word("TRANSACTION") {
+			return "START TRANSACTION", true
+		}
+		return "", false
+	case "COMMIT", "ROLLBACK":
+		if !c.word("WORK") {
+			c.word("TRANSACTION")
+		}
+		if c.word("PREPARED") || (word == "ROLLBACK" && c.word("TO")) {
+			return "", false
+		}
+		return word, true
+	case "END", "ABORT":
+		return word, true
+	}
+	return "", false
+}
+
 // cursor reads the tokens of a statement head, skipping comments and hints.
 type cursor struct {
 	tokens []Token

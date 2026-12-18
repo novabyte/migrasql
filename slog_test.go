@@ -88,6 +88,12 @@ func TestLogEvents(t *testing.T) {
 			msg:   "migration changed after it was applied",
 			attrs: migrationAttrs,
 		}, {
+			name:  "missing",
+			event: Event{Kind: EventMissing, Direction: Down, Migration: migration},
+			level: "WARN",
+			msg:   "applied migration not in the source",
+			attrs: migrationAttrs,
+		}, {
 			name:  "marked",
 			event: Event{Kind: EventStarted, Direction: Down, Migration: migration, Marked: true},
 			level: "INFO",

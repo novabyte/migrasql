@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - **Breaking:** `cli`: the command line can no longer override settings the program provides. With the program's database, in `Options.Migrator.DB` or `Options.OpenDB`, there is no `-url`, `-url-env`, or `-driver`. When the `Migrator` sets `Table`, `Schema`, or `Lock`, there is no `-table`, `-schema`, or `-lock`. To keep a setting adjustable, leave it unset or add your own flag with `Options.Flags`.
+- **Breaking:** Migration files: `BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, and `ABORT` are errors in a section which runs in a transaction. They broke the migration's transaction, so a failure after them left earlier statements applied but not recorded. Remove them, and mark the section `notransaction` if it can't run in one transaction. This affects sql-migrate files which split a migration with `COMMIT; BEGIN;`.
 - `cli`: with embedded migrations, `new` fails when its directory doesn't exist, instead of creating it.
 - Error hints: `AutoLock` on CockroachDB says it has no session lock and suggests running without one. `Down` on a migration missing from the source also suggests running the release which has it.
 
@@ -17,10 +18,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `cli`: `Options.OpenDB` opens the program's database only for commands which need one, so `help` and `validate` work without it.
 - `cli`: `Options.Flags` adds the program's own flags, such as `-config`.
 - `cli`: `Options.Args` sets the arguments for `Main`, so a subcommand such as `app migrate` gets its signal handling and exit statuses.
+- `EventMissing`: `Exec` and `Mark` report each applied migration which `AllowMissing` lets them ignore, such as one a newer release applied. The command line tool prints a warning, and `LogEvents` logs it at WARN.
 
 ### Fixed
 
-- Documentation: CockroachDB has no `pg_advisory_lock`, so `PostgresLock` fails there; the docs said it locked nothing but succeeded. They now also explain `autocommit_before_ddl`: since v25.2 it can leave a failed migration half applied. There's a `LockFunc` example that works around both.
+- Documentation: CockroachDB has no `pg_advisory_lock`, so `PostgresLock` fails there; the docs said it locked nothing but succeeded. They now also explain two settings to turn off for migrations: `autocommit_before_ddl`, which since v25.2 can leave a failed migration half applied, and `create_table_with_schema_locked`, which since v26.1 stops later migrations from altering tables. There's a `LockFunc` example that handles all three.
 
 ## [0.9.0] - 2026-12-18
 

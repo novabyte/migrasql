@@ -68,16 +68,21 @@ func ExampleMigrator_Mark() {
 // CockroachDB has no lock which lasts for a session, but v26.3 and later have
 // transaction-level advisory locks, in preview. This LockFunc holds one in a
 // transaction on a second connection for the whole call, so the pool must
-// allow two open connections. It also turns autocommit_before_ddl off, so that
-// a migration which fails is rolled back as a whole.
+// allow two open connections. It also turns off autocommit_before_ddl, so that
+// a migration which fails is rolled back as a whole, and
+// create_table_with_schema_locked, so that a later migration can alter the
+// tables in its transaction.
 func ExampleLockFunc_cockroachDB() {
 	var db *sql.DB // a CockroachDB v26.3 or later database, from sql.Open
 
 	// Any number, the same in every program which migrates the database.
 	const lockKey int64 = 4281738227
+	settings := []string{"autocommit_before_ddl", "create_table_with_schema_locked"}
 	lock := func(ctx context.Context, conn *sql.Conn, schema, table string) (func(context.Context) error, error) {
-		if _, err := conn.ExecContext(ctx, "SET autocommit_before_ddl = off"); err != nil {
-			return nil, err
+		for _, setting := range settings {
+			if _, err := conn.ExecContext(ctx, "SET "+setting+" = off"); err != nil {
+				return nil, err
+			}
 		}
 		// The transaction outlasts ctx, which limits only the wait.
 		tx, err := db.BeginTx(context.WithoutCancel(ctx), nil)
@@ -89,9 +94,13 @@ func ExampleLockFunc_cockroachDB() {
 			return nil, err
 		}
 		return func(ctx context.Context) error {
-			_, err := conn.ExecContext(ctx, "RESET autocommit_before_ddl")
 			// Ending the transaction releases the lock.
-			return errors.Join(err, tx.Rollback())
+			err := tx.Rollback()
+			for _, setting := range settings {
+				_, resetErr := conn.ExecContext(ctx, "RESET "+setting)
+				err = errors.Join(err, resetErr)
+			}
+			return err
 		}, nil
 	}
 

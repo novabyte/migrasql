@@ -54,7 +54,8 @@
 // "-- +migrate Up notransaction", runs that section outside a transaction.
 // The sql-migrate directives "+migrate StatementBegin" and
 // "+migrate StatementEnd" are accepted and ignored, so files written for
-// sql-migrate work as they are.
+// sql-migrate work as they are, unless they begin or end transactions
+// themselves.
 //
 // Statements end with ';'. A ';' doesn't end a statement inside a string, a
 // quoted name, a comment, parentheses, a PostgreSQL dollar-quoted body, or
@@ -70,6 +71,13 @@
 // and \connect, COPY ... FROM STDIN, and the mysql client's DELIMITER. Files
 // may use LF, CRLF or CR line endings, and may start with a UTF-8 byte order
 // mark.
+//
+// In a section which runs in a transaction, a statement which begins or ends
+// one is an error: BEGIN, START TRANSACTION, COMMIT, END, ROLLBACK or ABORT.
+// It would break the migration's transaction: a COMMIT, for example, commits
+// the earlier statements before the migration is recorded, so a failure
+// after it leaves them applied. ROLLBACK TO a savepoint is allowed. To run
+// statements in transactions of your own, mark the section notransaction.
 //
 // # Sources
 //
@@ -120,9 +128,10 @@
 //
 //   - An applied migration which is not in the source, such as one whose
 //     file was deleted or which a newer release applied, is an error wrapping
-//     [ErrMissing], unless Migrator.AllowMissing is set, which allows both.
-//     Exec with Down still fails if it has to roll one back, while Mark with
-//     Down removes its record.
+//     [ErrMissing], unless Migrator.AllowMissing is set, which allows both,
+//     and makes Exec and Mark report each one as [EventMissing]. Exec with
+//     Down still fails if it has to roll one back, while Mark with Down
+//     removes its record.
 //   - A pending migration whose ID sorts before an applied one, as after
 //     merging two branches which both add migrations, is an error wrapping
 //     [ErrOutOfOrder], unless Migrator.AllowOutOfOrder is set. Down doesn't
@@ -142,7 +151,7 @@
 // DDL statement as it runs, so on them a failed migration can leave its
 // earlier DDL statements applied, even in a transaction. Keep each migration
 // to one DDL statement where you can. CockroachDB does the same by default;
-// see CockroachDB for the setting which stops it.
+// see CockroachDB for the settings which stop it.
 //
 // Put statements which can't run inside a transaction in a migration of
 // their own, with notransaction on its directive. Such a section has no
@@ -235,8 +244,10 @@
 // The migrations after the Target stay pending, and Exec applies them as
 // usual. Mark with Down removes records without rolling anything back: the
 // most recent one, or more with Max, Target or All. A project moving from
-// sql-migrate keeps its files as they are, and adopts its database the same
-// way, with the last migration in sql-migrate's history as the Target.
+// sql-migrate keeps its files, except for any COMMIT and BEGIN statements
+// with which a file ends sql-migrate's transaction early: it removes them,
+// and marks the section notransaction instead. It adopts its database the
+// same way, with the last migration in sql-migrate's history as the Target.
 //
 // # Locking
 //
@@ -250,12 +261,22 @@
 // the database what it is on each call, then locks like PostgresLock or
 // MySQLLock, or not at all on SQLite. It fails on any other database.
 //
-// Both locks wait as long as the context allows, so give the call a context
-// with a deadline to limit the wait. The Migrator holds the lock for the
-// whole call, on one connection. It releases the lock when the call ends,
-// even if the call's context has ended, and allows the database 30 seconds to
-// respond. If releasing fails, it closes the connection, which ends the
-// session and its lock.
+// Both locks wait as long as the context allows. The Migrator holds the lock
+// for the whole call, on one connection. It releases the lock when the call
+// ends, even if the call's context has ended, and allows the database 30
+// seconds to respond. If releasing fails, it closes the connection, which
+// ends the session and its lock.
+//
+// A deadline on the call's context limits the wait and the migrations
+// together. To limit only the wait, give the lock a deadline of its own; the
+// function which releases the lock gets another context, so the deadline
+// doesn't reach it:
+//
+//	migrator.Lock = func(ctx context.Context, conn *sql.Conn, schema, table string) (func(context.Context) error, error) {
+//		ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+//		defer cancel()
+//		return migrasql.PostgresLock(ctx, conn, schema, table)
+//	}
 //
 // The lock needs one server session for the whole call. Connect to
 // PostgreSQL directly or through a session-mode pool, not a transaction-mode
@@ -287,13 +308,14 @@
 //
 // Set Migrator.OnEvent to follow a call as it runs. With a Lock, every call
 // reports [EventLockWaiting] before it asks for the lock, and [EventLocked]
-// once it holds it. Exec and Mark then report [EventChanged] for each applied
-// migration which was edited, and for each migration they run, [EventStarted]
-// followed by [EventCompleted] or [EventFailed]. Exec also reports
-// [EventStatement] after each statement, with its SQL, position, line and
-// duration. Events from Mark have Marked set. OnEvent runs on the goroutine
-// which made the call and, apart from EventLockWaiting, while the lock is
-// held, so it should return quickly.
+// once it holds it. Exec and Mark then report [EventMissing] for each applied
+// migration which is not in the source, when AllowMissing is set,
+// [EventChanged] for each which was edited, and for each migration they run,
+// [EventStarted] followed by [EventCompleted] or [EventFailed]. Exec also
+// reports [EventStatement] after each statement, with its SQL, position, line
+// and duration. Events from Mark have Marked set. OnEvent runs on the
+// goroutine which made the call and, apart from EventLockWaiting, while the
+// lock is held, so it should return quickly.
 //
 // EventLockWaiting comes on every call with a Lock, even when no other
 // Migrator holds the lock. To report only a wait which lasts, start a timer
@@ -314,10 +336,11 @@
 //
 //	migrator.OnEvent = migrasql.LogEvents(slog.Default())
 //
-// Started and completed migrations are logged at INFO, changed migrations at
-// WARN, failures at ERROR, and statements and lock waits at DEBUG. Only the
-// statement records include SQL, which can contain secrets such as
-// passwords, so enable the debug level only where that is acceptable.
+// Started and completed migrations are logged at INFO, changed and missing
+// migrations at WARN, failures at ERROR, and statements and lock waits at
+// DEBUG. Only the statement records include SQL, which can contain secrets
+// such as passwords, so enable the debug level only where that is
+// acceptable.
 //
 // # Testing
 //
@@ -414,13 +437,23 @@
 // preview, which a LockFunc can hold for the whole call in a transaction on a
 // second connection, as in the CockroachDB example of LockFunc.
 //
-// Since v25.2, CockroachDB commits the open transaction before each DDL
-// statement, unless the session setting autocommit_before_ddl is off. So by
-// default a migration which fails part way leaves its earlier statements
-// applied but not recorded, and applying it again fails. Turn the setting
-// off, with the pgx driver in the database URL, as in
-// postgres://root@localhost:26257/app?autocommit_before_ddl=off, or in a
-// LockFunc which sets it for the call and resets it when it unlocks.
+// Two session settings, on by default in recent versions, break the
+// transaction of each migration, so turn them off for migrations:
+//
+//   - Since v25.2, autocommit_before_ddl commits the open transaction before
+//     each DDL statement. A migration which fails part way then leaves its
+//     earlier statements applied but not recorded, and applying it again
+//     fails.
+//   - Since v26.1, create_table_with_schema_locked creates each table
+//     schema-locked, and a later migration can't alter a schema-locked table
+//     inside its transaction. Tables created without it lose the faster path
+//     it gives changefeeds.
+//
+// With the pgx driver, turn both off in the database URL, as in
+// postgres://root@localhost:26257/app?autocommit_before_ddl=off&create_table_with_schema_locked=off,
+// which also works with v24.1, which ignores the second setting it lacks. Or
+// set them in a LockFunc which resets them when it unlocks, as in the
+// CockroachDB example of LockFunc.
 //
 // # MySQL and MariaDB
 //

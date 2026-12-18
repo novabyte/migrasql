@@ -951,6 +951,61 @@ func describeEvent(event migrasql.Event) string {
 	return text
 }
 
+// TestMissingEvents checks that Exec and Mark report each applied migration
+// which AllowMissing lets them ignore, sorted by ID, before anything runs.
+func TestMissingEvents(t *testing.T) {
+	history := func() *pgxmock.Rows {
+		return pgxmock.NewRows(historyCol).
+			AddRow("0001_a", appliedAt(testNow), nil, nil).
+			AddRow("0009_newer", appliedAt(testNow.Add(time.Minute)), nil, nil).
+			AddRow("0000_gone", appliedAt(testNow.Add(2*time.Minute)), nil, nil)
+	}
+	newMigrator := func(db *sql.DB, events *[]string) *migrasql.Migrator {
+		migrator := migratorFor(db, nil, testMigrations()[:2])
+		migrator.AllowMissing = true
+		migrator.OnEvent = func(event migrasql.Event) { *events = append(*events, describeEvent(event)) }
+		return migrator
+	}
+
+	t.Run("exec up", func(t *testing.T) {
+		db, mock := newMock(t)
+		mock.ExpectExec(createHistory).WillReturnResult(noRows)
+		mock.ExpectQuery(selectHistory).WillReturnRows(history())
+		mock.ExpectExec("CREATE INDEX CONCURRENTLY b ON a (id)").WillReturnResult(noRows)
+		mock.ExpectExec(insertHistory(testMigration("0002_b"))).WillReturnResult(oneRow)
+		mock.ExpectClose()
+
+		var events []string
+		if _, err := newMigrator(db, &events).Exec(t.Context(), migrasql.Up, migrasql.ExecOptions{}); err != nil {
+			t.Fatalf("Exec() error = %v", err)
+		}
+		want := []string{"missing up 0000_gone", "missing up 0009_newer", "started up 0002_b", "statement up 0002_b 1 of 1: CREATE INDEX CONCURRENTLY b ON a (id)", "completed up 0002_b"}
+		if !slices.Equal(events, want) {
+			t.Errorf("events = %q, want %q", events, want)
+		}
+		finish(t, db, mock, true)
+	})
+
+	t.Run("mark down removes the record of a missing migration", func(t *testing.T) {
+		db, mock := newMock(t)
+		mock.ExpectExec(createHistory).WillReturnResult(noRows)
+		mock.ExpectQuery(selectHistory).WillReturnRows(history())
+		mock.ExpectBegin()
+		mock.ExpectExec(deleteHistory("0000_gone")).WillReturnResult(oneRow)
+		mock.ExpectCommit()
+
+		var events []string
+		if _, err := newMigrator(db, &events).Mark(t.Context(), migrasql.Down, migrasql.ExecOptions{}); err != nil {
+			t.Fatalf("Mark() error = %v", err)
+		}
+		want := []string{"missing down 0000_gone", "missing down 0009_newer", "started down 0000_gone", "completed down 0000_gone"}
+		if !slices.Equal(events, want) {
+			t.Errorf("events = %q, want %q", events, want)
+		}
+		finish(t, db, mock, false)
+	})
+}
+
 // TestLockEvents checks that every call which takes the lock reports the wait
 // and how long it took, and that nothing is reported without a lock.
 func TestLockEvents(t *testing.T) {

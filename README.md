@@ -11,7 +11,7 @@ migrasql was created and is maintained by Chris Molozian ([@novabyte](https://gi
 
 ## Features
 
-* **Plain SQL files** - An Up section and an optional Down section. Files written for [sql-migrate](https://github.com/rubenv/sql-migrate) work as they are.
+* **Plain SQL files** - An Up section and an optional Down section. Files written for [sql-migrate](https://github.com/rubenv/sql-migrate) work as they are, unless they commit or begin transactions themselves.
 * **Statements split for you** - Function bodies, triggers, and stored procedures need no special markers and no `DELIMITER`.
 * **No dependencies** - The library and package `cli` use only the Go standard library, and work with any `database/sql` driver.
 * **One history table** - The same SQL creates it on PostgreSQL, MySQL, MariaDB, and SQLite.
@@ -291,7 +291,7 @@ DATABASE_URL='mysql://app@localhost:3306/app' go tool migrate up
   ```
 
 * **Edited migrations** - With `-reject-changed`, `up`, `down`, `redo`, `reset`, and `-dry-run` fail before running anything, and `status` exits with status 1 after its output. To keep an intended edit, record its new checksum as [Changed Migrations](https://pkg.go.dev/github.com/novabyte/migrasql#hdr-Changed_Migrations) explains.
-* **Locks** - A lock needs one database session for the whole command, so don't connect through a pooler in transaction mode. `-timeout` limits a command, including its wait for the lock. CockroachDB has no session lock, so use `-lock none` and one migrator at a time, and add `autocommit_before_ddl=off` to its URL so that a failed migration rolls back as a whole.
+* **Locks** - A lock needs one database session for the whole command, so don't connect through a pooler in transaction mode. `-timeout` limits a command, including its wait for the lock. CockroachDB has no session lock, so use `-lock none` and one migrator at a time, and add `autocommit_before_ddl=off&create_table_with_schema_locked=off` to its URL so that a failed migration rolls back as a whole and later migrations can alter its tables.
 * **Exit status** - 0 on success, 1 on failure, 2 for an invalid command line, and 130 or 143 when Ctrl-C or SIGTERM stopped a command. A stopped command still releases the lock. A second Ctrl-C ends the program at once.
 * **Secrets** - Errors never include the database URL. Prefer an environment variable to `-url`, which shows up in process listings and shell history. Progress output shows SQL, which can hold secrets, only with `-v`.
 * **Read replicas** - `status` and `-dry-run` only read the history table, so they work on a read replica.

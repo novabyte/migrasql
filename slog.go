@@ -12,8 +12,9 @@ import (
 // logger, or to slog.Default() if logger is nil.
 //
 // Started and completed migrations are logged at slog.LevelInfo, changed
-// migrations at slog.LevelWarn, and failed migrations at slog.LevelError,
-// with the error. Statements and lock waits are logged at slog.LevelDebug.
+// and missing migrations at slog.LevelWarn, and failed migrations at
+// slog.LevelError, with the error. Statements and lock waits are logged at
+// slog.LevelDebug.
 // Only the statement records include SQL, which can contain secrets such as
 // passwords, so enable the debug level only where that is acceptable.
 //
@@ -80,6 +81,8 @@ func eventLevel(kind EventKind) (slog.Level, string) {
 		return slog.LevelDebug, "acquired the migration lock"
 	case EventStatement:
 		return slog.LevelDebug, "statement completed"
+	case EventMissing:
+		return slog.LevelWarn, "applied migration not in the source"
 	default:
 		return slog.LevelInfo, "migration event " + kind.String()
 	}

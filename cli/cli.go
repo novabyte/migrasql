@@ -790,6 +790,8 @@ func (r *runner) printEvent(event migrasql.Event) {
 	switch event.Kind {
 	case migrasql.EventChanged:
 		fmt.Fprintf(r.stderr, "warning: %s was changed after being applied, its Up section no longer matches the recorded checksum\n", event.Migration.ID)
+	case migrasql.EventMissing:
+		fmt.Fprintf(r.stderr, "warning: applied migration %s is not in the source; a newer release may have applied it, or its file was deleted or renamed\n", event.Migration.ID)
 	case migrasql.EventLockWaiting:
 		if r.cfg.verbose {
 			fmt.Fprintln(r.stderr, "waiting for the migration lock")

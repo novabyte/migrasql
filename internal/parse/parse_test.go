@@ -582,3 +582,47 @@ func TestParse(t *testing.T) {
 		})
 	}
 }
+
+func TestTransactionControl(t *testing.T) {
+	cases := []struct {
+		input string
+		want  string // "" for a statement which doesn't begin or end a transaction
+	}{
+		{input: "BEGIN", want: "BEGIN"},
+		{input: "begin transaction isolation level serializable", want: "BEGIN"},
+		{input: "BEGIN IMMEDIATE", want: "BEGIN"},
+		{input: "/* go */ BEGIN WORK", want: "BEGIN"},
+		{input: "START TRANSACTION READ WRITE", want: "START TRANSACTION"},
+		{input: "COMMIT", want: "COMMIT"},
+		{input: "COMMIT WORK AND CHAIN", want: "COMMIT"},
+		{input: "END", want: "END"},
+		{input: "END TRANSACTION", want: "END"},
+		{input: "ROLLBACK", want: "ROLLBACK"},
+		{input: "ROLLBACK TRANSACTION", want: "ROLLBACK"},
+		{input: "ABORT", want: "ABORT"},
+		{input: "ROLLBACK TO SAVEPOINT s"},
+		{input: "ROLLBACK WORK TO s"},
+		{input: "COMMIT PREPARED 'tx'"},
+		{input: "ROLLBACK PREPARED 'tx'"},
+		{input: "BEGIN NOT ATOMIC SELECT 1; END"},
+		{input: "START REPLICA"},
+		{input: "SAVEPOINT s"},
+		{input: "RELEASE SAVEPOINT s"},
+		{input: `"commit"`},
+		{input: "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; END"},
+		{input: "DO $$ BEGIN PERFORM 1; END $$"},
+		{input: "UPDATE t SET commit = 1"},
+	}
+	for _, tt := range cases {
+		t.Run(tt.input, func(t *testing.T) {
+			stmts, err := Parse(tt.input)
+			if err != nil || len(stmts) != 1 {
+				t.Fatalf("Parse(%q) = %d statements, %v", tt.input, len(stmts), err)
+			}
+			got, ok := TransactionControl(stmts[0].Tokens)
+			if got != tt.want || ok != (tt.want != "") {
+				t.Errorf("TransactionControl(%q) = %q, %t, want %q", tt.input, got, ok, tt.want)
+			}
+		})
+	}
+}

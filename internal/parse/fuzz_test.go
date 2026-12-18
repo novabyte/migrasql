@@ -12,7 +12,7 @@ import (
 // FuzzParse checks that Parse doesn't panic or hang, and that Body() is a
 // faithful rendering of each statement: lexing it gives back the statement's
 // tokens, with the same tokens adjacent, and parsing it gives back one
-// statement with the same Body().
+// statement with the same Body() and the same TransactionControl result.
 func FuzzParse(f *testing.F) {
 	seeds := []string{
 		"",
@@ -96,6 +96,12 @@ func FuzzParse(f *testing.F) {
 			}
 			if got := again[0].Body(); got != body {
 				t.Fatalf("statement %d: Parse(%q): got body %q, want %q", i, body+";", got, body)
+			}
+			// Whether a statement begins or ends a transaction doesn't
+			// depend on the comments and spacing which Body() changes.
+			word, ok := TransactionControl(stmt.Tokens)
+			if againWord, againOK := TransactionControl(again[0].Tokens); againWord != word || againOK != ok {
+				t.Fatalf("statement %d: TransactionControl() = %q, %t, but %q, %t for its body %q", i, word, ok, againWord, againOK, body)
 			}
 		}
 	})
