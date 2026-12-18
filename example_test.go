@@ -84,7 +84,7 @@ func ExampleFSMigrationSource() {
 		"migrations/002_names.sql": {Data: []byte("-- +migrate Up\nALTER TABLE users ADD COLUMN name text;\n")},
 	}
 	source := &migrasql.FSMigrationSource{FileSystem: files, RootDir: "migrations"}
-	migrations, err := source.Load()
+	migrations, err := source.Load(context.Background())
 	if err != nil {
 		log.Fatal(err)
 	}

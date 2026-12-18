@@ -1006,7 +1006,7 @@ func (r *runner) newCommand(*flag.FlagSet) func(context.Context, []string) error
 }
 
 func (r *runner) validateCommand(*flag.FlagSet) func(context.Context, []string) error {
-	return func(_ context.Context, args []string) error {
+	return func(ctx context.Context, args []string) error {
 		if err := noArgs(args); err != nil {
 			return err
 		}
@@ -1014,7 +1014,7 @@ func (r *runner) validateCommand(*flag.FlagSet) func(context.Context, []string) 
 		if err != nil {
 			return err
 		}
-		migrations, err := source.Load()
+		migrations, err := source.Load(ctx)
 		if err != nil {
 			return err
 		}

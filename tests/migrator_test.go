@@ -770,7 +770,7 @@ func TestTableAndSchema(t *testing.T) {
 
 type sourceFunc func() ([]*migrasql.Migration, error)
 
-func (f sourceFunc) Load() ([]*migrasql.Migration, error) { return f() }
+func (f sourceFunc) Load(context.Context) ([]*migrasql.Migration, error) { return f() }
 
 func TestSortsCustomSource(t *testing.T) {
 	db, mock := newMock(t)
@@ -1077,7 +1077,7 @@ func TestRejectChanged(t *testing.T) {
 // error for one which fails.
 func TestStatementLines(t *testing.T) {
 	source := &migrasql.DirMigrationSource{Dir: "../testdata/migrations"}
-	migrations, err := source.Load()
+	migrations, err := source.Load(t.Context())
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}

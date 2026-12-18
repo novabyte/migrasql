@@ -15,6 +15,7 @@
 package pgcheck_test
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"testing/fstest"
@@ -31,7 +32,7 @@ func ExampleCheck() {
 		"002_users_email.sql": {Data: []byte("-- +migrate Up\nCREATE INDEX CONCURRENTLY users_email ON users (email);\n\n-- +migrate Down notransaction\nDROP INDEX CONCURRENTLY users_email;\n")},
 	}
 	source := &migrasql.FSMigrationSource{FileSystem: files}
-	migrations, err := source.Load()
+	migrations, err := source.Load(context.Background())
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -116,7 +116,7 @@ func TestNew(t *testing.T) {
 		t.Errorf("file = %q, want the template", data)
 	}
 	source := &migrasql.DirMigrationSource{Dir: dir}
-	if _, err := source.Load(); err != nil {
+	if _, err := source.Load(t.Context()); err != nil {
 		t.Errorf("new migration does not parse: %v", err)
 	}
 

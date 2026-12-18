@@ -94,7 +94,7 @@ func TestCheck(t *testing.T) {
 		"001_index.sql": {Data: []byte("-- +migrate Up\nCREATE TABLE t (a int);\n\nCREATE INDEX CONCURRENTLY i ON t (a);\n-- +migrate Down\nDROP INDEX CONCURRENTLY i;\nDROP TABLE t;\n")},
 		"002_index.sql": {Data: []byte("-- +migrate Up notransaction\nCREATE INDEX CONCURRENTLY j ON t (a);\n-- +migrate Down\nDROP INDEX CONCURRENTLY j;\n")},
 	}}
-	migrations, err := source.Load()
+	migrations, err := source.Load(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}

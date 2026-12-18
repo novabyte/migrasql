@@ -302,7 +302,7 @@ func TestIntegrationLifecycle(t *testing.T) {
 		ctx := t.Context()
 		db, _ := e.open(t)
 		source := &migrasql.DirMigrationSource{Dir: e.dir}
-		migrations, err := source.Load()
+		migrations, err := source.Load(t.Context())
 		if err != nil {
 			t.Fatalf("Load() error = %v", err)
 		}
@@ -572,7 +572,7 @@ func TestIntegrationAutoLock(t *testing.T) {
 	forEachEngine(t, func(t *testing.T, e engine) {
 		db, _ := e.open(t)
 		source := &migrasql.DirMigrationSource{Dir: e.dir}
-		migrations, err := source.Load()
+		migrations, err := source.Load(t.Context())
 		if err != nil {
 			t.Fatalf("Load() error = %v", err)
 		}

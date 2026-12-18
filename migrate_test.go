@@ -15,6 +15,8 @@
 package migrasql
 
 import (
+	"context"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -426,7 +428,7 @@ func TestFSMigrationSource(t *testing.T) {
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
 			source := &FSMigrationSource{FileSystem: tt.fileSystem, RootDir: tt.rootDir}
-			got, err := source.Load()
+			got, err := source.Load(t.Context())
 			if tt.wantErr != "" {
 				if err == nil {
 					t.Fatalf("Load() = %q, want error", migrationIDs(got))
@@ -444,6 +446,13 @@ func TestFSMigrationSource(t *testing.T) {
 			}
 		})
 	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	source := &FSMigrationSource{FileSystem: fstest.MapFS{"1_a.sql": {Data: []byte(up)}}}
+	if got, err := source.Load(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("Load() with a cancelled context = %q, %v, want context.Canceled", migrationIDs(got), err)
+	}
 }
 
 func TestDirMigrationSource(t *testing.T) {
@@ -459,7 +468,7 @@ func TestDirMigrationSource(t *testing.T) {
 
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := (&DirMigrationSource{Dir: tt.dir}).Load()
+			got, err := (&DirMigrationSource{Dir: tt.dir}).Load(t.Context())
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("Load() = %q, %v, want an error containing %q", migrationIDs(got), err, tt.wantErr)
@@ -492,7 +501,7 @@ func TestDirMigrationSourceSymlinks(t *testing.T) {
 		t.Skipf("symbolic links are not supported here: %v", err)
 	}
 
-	got, err := (&DirMigrationSource{Dir: dir}).Load()
+	got, err := (&DirMigrationSource{Dir: dir}).Load(t.Context())
 	if err != nil {
 		t.Fatalf("Load() with a link inside Dir error = %v", err)
 	}
@@ -503,7 +512,7 @@ func TestDirMigrationSourceSymlinks(t *testing.T) {
 	if err := os.Symlink(filepath.Join("..", "outside.sql"), filepath.Join(dir, "002_outside.sql")); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := (&DirMigrationSource{Dir: dir}).Load(); err == nil || !strings.Contains(err.Error(), "002_outside.sql") {
+	if got, err := (&DirMigrationSource{Dir: dir}).Load(t.Context()); err == nil || !strings.Contains(err.Error(), "002_outside.sql") {
 		t.Fatalf("Load() with a link outside Dir = %q, %v, want an error naming the link", migrationIDs(got), err)
 	}
 }
@@ -511,7 +520,7 @@ func TestDirMigrationSourceSymlinks(t *testing.T) {
 func TestMemoryMigrationSource(t *testing.T) {
 	input := []*Migration{{ID: "0010_c"}, {ID: "0002_b"}, {ID: "0001_a"}}
 	source := &MemoryMigrationSource{Migrations: input}
-	got, err := source.Load()
+	got, err := source.Load(t.Context())
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
@@ -523,7 +532,7 @@ func TestMemoryMigrationSource(t *testing.T) {
 	}
 
 	source.Migrations = append(source.Migrations, &Migration{ID: "0001_a"})
-	if got, err := source.Load(); err == nil {
+	if got, err := source.Load(t.Context()); err == nil {
 		t.Errorf("Load() with a duplicate ID = %q, want error", migrationIDs(got))
 	}
 }

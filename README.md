@@ -243,7 +243,7 @@ func migrate(ctx context.Context, db *sql.DB, logger *slog.Logger) error {
 ```go
 func TestMigrations(t *testing.T) {
     source := &migrasql.FSMigrationSource{FileSystem: migrations, RootDir: "migrations"}
-    all, err := source.Load() // also fails on files which don't parse
+    all, err := source.Load(t.Context()) // also fails on files which don't parse
     if err != nil {
         t.Fatal(err)
     }

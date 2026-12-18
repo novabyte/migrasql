@@ -59,7 +59,7 @@ func (w Warning) String() string {
 // with Up before Down. Call it in a test to catch these before a migration
 // reaches a database:
 //
-//	migrations, err := source.Load()
+//	migrations, err := source.Load(t.Context())
 //	...
 //	for _, warning := range pgcheck.Check(migrations) {
 //		t.Error(warning)
