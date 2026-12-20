@@ -26,6 +26,7 @@ tasks:
         - go vet ./...
         - cd tests && go vet ./...
         - cd cmd/migrasql && go vet ./...
+        - cd cmd/migrasqlfmt && go vet ./...
         preconditions:
         -   sh: 'go version'
             msg: 'Go compiler must be installed, and on the system path.'
@@ -36,6 +37,7 @@ tasks:
         - go tool -modfile=tests/go.mod staticcheck ./...
         - cd tests && go tool staticcheck ./...
         - cd cmd/migrasql && go tool -modfile=../../tests/go.mod staticcheck ./...
+        - cd cmd/migrasqlfmt && go tool -modfile=../../tests/go.mod staticcheck ./...
         preconditions:
         -   sh: 'go version'
             msg: 'Go compiler must be installed, and on the system path.'
@@ -46,23 +48,39 @@ tasks:
         - go tool -modfile=tests/go.mod govulncheck ./...
         - cd tests && go test -c -o ../bin/tests.test . && go tool govulncheck -mode binary ../bin/tests.test
         - cd cmd/migrasql && go tool -modfile=../../tests/go.mod govulncheck ./...
+        - cd cmd/migrasqlfmt && go tool -modfile=../../tests/go.mod govulncheck ./...
         preconditions:
         -   sh: 'go version'
             msg: 'Go compiler must be installed, and on the system path.'
 
     test:
-        desc: "Run the library, mocked and SQLite tests, and PostgreSQL or MySQL tests when MIGRASQL_TEST_POSTGRES_URL or MIGRASQL_TEST_MYSQL_DSN is set."
+        desc: "Run the library, mocked and SQLite tests, the migrasqlfmt tests against the released and the local library, and PostgreSQL or MySQL tests when MIGRASQL_TEST_POSTGRES_URL or MIGRASQL_TEST_MYSQL_DSN is set."
         cmds:
         - go test -race -timeout 5m ./...
         - cd tests && go test -race -timeout 5m ./...
+        - cd cmd/migrasqlfmt && go test -race -timeout 5m ./...
+        - task: test-local
         preconditions:
         -   sh: 'go version'
             msg: 'Go compiler must be installed, and on the system path.'
 
+    test-local:
+        desc: "Test migrasqlfmt against the library in this repository rather than the released one its go.mod requires, so that a change to internal/parse which breaks it fails now, not after the next release."
+        cmds:
+        - mkdir -p bin && rm -f bin/go.work bin/go.work.sum
+        - GOWORK="{{ .WORKFILE }}" go work init . ./cmd/migrasqlfmt
+        - cd cmd/migrasqlfmt && GOWORK="{{ .WORKFILE }}" go test -race -timeout 5m ./...
+        preconditions:
+        -   sh: 'go version'
+            msg: 'Go compiler must be installed, and on the system path.'
+        vars:
+            WORKFILE: '{{ .ROOT_DIR }}/bin/go.work'
+
     fuzz:
-        desc: "Fuzz the SQL parser for FUZZTIME (default 30s), such as task fuzz FUZZTIME=2m."
+        desc: "Fuzz the SQL parser, then the formatter, for FUZZTIME each (default 30s), such as task fuzz FUZZTIME=2m."
         cmds:
         - go test -run '^$' -fuzz FuzzParse -fuzztime {{ .FUZZTIME }} ./internal/parse
+        - cd cmd/migrasqlfmt && go test -run '^$' -fuzz FuzzFormat -fuzztime {{ .FUZZTIME }} ./internal/format
         preconditions:
         -   sh: 'go version'
             msg: 'Go compiler must be installed, and on the system path.'
@@ -70,10 +88,10 @@ tasks:
             FUZZTIME: '{{ .FUZZTIME | default "30s" }}'
 
     build:
-        desc: "Build the migrasql command into bin/."
+        desc: "Build the migrasql and migrasqlfmt commands into bin/."
         cmds:
-        - go build -o ../../bin/migrasql .
-        dir: 'cmd/migrasql'
+        - cd cmd/migrasql && go build -o ../../bin/migrasql .
+        - cd cmd/migrasqlfmt && go build -o ../../bin/migrasqlfmt .
         preconditions:
         -   sh: 'go version'
             msg: 'Go compiler must be installed, and on the system path.'

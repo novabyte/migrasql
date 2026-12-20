@@ -1,0 +1,35 @@
+-- +migrate Up
+CREATE TABLE IF NOT EXISTS notes (
+    id integer PRIMARY KEY AUTOINCREMENT,
+    body text NOT NULL,
+    [order] integer NOT NULL DEFAULT 0,
+    created_at text NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+) STRICT;
+
+CREATE TABLE kv (k text PRIMARY KEY, v blob) WITHOUT rowid;
+
+INSERT OR REPLACE INTO kv (k, v) VALUES ('version', x'01');
+
+CREATE TRIGGER IF NOT EXISTS notes_touch
+    AFTER UPDATE OF body ON notes
+    FOR EACH ROW
+    WHEN new.body <> old.body
+BEGIN
+    UPDATE notes
+       SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+     WHERE id = new.id;
+    INSERT INTO log (msg) VALUES ('touched ' || new.id);
+END;
+
+SELECT json_extract(v, '$.a') AS a,
+       k GLOB 'v*'
+  FROM kv
+ WHERE k IN ('a', 'b', 'c')
+UNION
+SELECT 'x',
+       0;
+
+PRAGMA foreign_keys = ON;
+
+-- +migrate Down
+DROP TRIGGER notes_touch;

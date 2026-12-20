@@ -41,6 +41,63 @@ jobs:
         -   name: 'Unit tests'
             run: 'go test -race -timeout 5m ./...'
 
+    migrasqlfmt:
+        name: 'migrasqlfmt (Go ${{ matrix.go }})'
+        runs-on: 'ubuntu-latest'
+        timeout-minutes: 20
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                -   go: 'go.mod'
+                    go-version-file: 'cmd/migrasqlfmt/go.mod'
+                -   go: 'stable'
+                    go-version: 'stable'
+        steps:
+        -   uses: 'actions/checkout@v7'
+        -   uses: 'actions/setup-go@v7'
+            with:
+                cache-dependency-path: '**/go.sum'
+                go-version: '${{ matrix.go-version }}'
+                go-version-file: '${{ matrix.go-version-file }}'
+        -   name: 'Unit tests'
+            run: 'go test -race -timeout 5m ./...'
+            working-directory: 'cmd/migrasqlfmt'
+
+    migrasqlfmt-local:
+        name: 'migrasqlfmt (local library)'
+        runs-on: 'ubuntu-latest'
+        timeout-minutes: 15
+        steps:
+        -   uses: 'actions/checkout@v7'
+        -   uses: 'actions/setup-go@v7'
+            with:
+                cache-dependency-path: '**/go.sum'
+                go-version: 'stable'
+        -   name: 'Use the local library'
+            run: |
+                echo "GOWORK=$RUNNER_TEMP/go.work" >> "$GITHUB_ENV"
+                export GOWORK="$RUNNER_TEMP/go.work"
+                go work init . ./cmd/migrasqlfmt
+                version=$(cd cmd/migrasqlfmt && go list -m -f '{{.Version}}' github.com/novabyte/migrasql)
+                if [ -n "$version" ]; then
+                    echo "::error::the formatter builds against github.com/novabyte/migrasql ${version}, not the local library"
+                    exit 1
+                fi
+        -   name: 'Unit tests'
+            run: 'go test -race -timeout 5m ./...'
+            working-directory: 'cmd/migrasqlfmt'
+        -   name: 'Fuzz FuzzFormat for 1m'
+            run: "go test -run '^$' -fuzz '^FuzzFormat$' -fuzztime 1m ."
+            working-directory: 'cmd/migrasqlfmt/internal/format'
+        -   name: 'Upload failing inputs'
+            if: 'failure()'
+            uses: 'actions/upload-artifact@v7'
+            with:
+                if-no-files-found: 'ignore'
+                name: 'fuzz-FuzzFormat-local'
+                path: 'cmd/migrasqlfmt/internal/format/testdata/fuzz'
+
     migrasql-os:
         name: 'migrasql (${{ matrix.os }}, Go ${{ matrix.go }})'
         runs-on: '${{ matrix.os }}'
@@ -80,6 +137,9 @@ jobs:
             working-directory: 'tests'
             env:
                 GOTOOLCHAIN: 'auto'
+        -   name: 'Formatter tests'
+            run: "go test ${{ runner.os != 'Windows' && '-race' || '' }} -timeout 5m ./..."
+            working-directory: 'cmd/migrasqlfmt'
 
     databases:
         name: 'databases (PostgreSQL, MySQL, MariaDB)'
@@ -138,17 +198,27 @@ jobs:
                 MIGRASQL_TEST_MYSQL_DSN: 'root:mariadb@tcp(127.0.0.1:3307)/'
 
     fuzz:
-        name: 'fuzz (FuzzParse, Go ${{ matrix.go }})'
+        name: 'fuzz (${{ matrix.target }}, Go ${{ matrix.go }})'
         runs-on: 'ubuntu-latest'
         timeout-minutes: 15
         strategy:
             fail-fast: false
             matrix:
+                go:
+                - 'go.mod'
+                - 'stable'
+                target:
+                - 'FuzzParse'
+                - 'FuzzFormat'
                 include:
                 -   go: 'go.mod'
                     go-version-file: 'go.mod'
                 -   go: 'stable'
                     go-version: 'stable'
+                -   target: 'FuzzParse'
+                    dir: 'internal/parse'
+                -   target: 'FuzzFormat'
+                    dir: 'cmd/migrasqlfmt/internal/format'
         steps:
         -   uses: 'actions/checkout@v7'
         -   uses: 'actions/setup-go@v7'
@@ -158,21 +228,21 @@ jobs:
                 go-version-file: '${{ matrix.go-version-file }}'
         -   name: 'Fuzz for 2m'
             env:
-                FUZZ_TARGET: 'FuzzParse'
+                FUZZ_TARGET: '${{ matrix.target }}'
             run: |
                 if ! go test -list "^$FUZZ_TARGET\$" . | grep -x "$FUZZ_TARGET" > /dev/null; then
                     echo "::error::fuzz target $FUZZ_TARGET not found in $PWD"
                     exit 1
                 fi
                 go test -run '^$' -fuzz "^$FUZZ_TARGET\$" -fuzztime 2m .
-            working-directory: 'internal/parse'
+            working-directory: '${{ matrix.dir }}'
         -   name: 'Upload failing inputs'
             if: 'failure()'
             uses: 'actions/upload-artifact@v7'
             with:
                 if-no-files-found: 'ignore'
-                name: 'fuzz-FuzzParse-${{ matrix.go }}'
-                path: 'internal/parse/testdata/fuzz'
+                name: 'fuzz-${{ matrix.target }}-${{ matrix.go }}'
+                path: '${{ matrix.dir }}/testdata/fuzz'
 
     govulncheck:
         name: 'govulncheck'
@@ -192,6 +262,9 @@ jobs:
         -   name: 'Command'
             run: 'go tool -modfile=../../tests/go.mod govulncheck ./...'
             working-directory: 'cmd/migrasql'
+        -   name: 'Formatter'
+            run: 'go tool -modfile=../../tests/go.mod govulncheck ./...'
+            working-directory: 'cmd/migrasqlfmt'
 
     staticcheck:
         name: 'go build, go vet, staticcheck (${{ matrix.module }})'
@@ -204,6 +277,7 @@ jobs:
                 - '.'
                 - 'tests'
                 - 'cmd/migrasql'
+                - 'cmd/migrasqlfmt'
         steps:
         -   uses: 'actions/checkout@v7'
         -   uses: 'actions/setup-go@v7'
@@ -246,3 +320,6 @@ jobs:
         -   name: 'Check go.mod and go.sum (command)'
             run: 'go mod tidy -diff'
             working-directory: 'cmd/migrasql'
+        -   name: 'Check go.mod and go.sum (formatter)'
+            run: 'go mod tidy -diff'
+            working-directory: 'cmd/migrasqlfmt'

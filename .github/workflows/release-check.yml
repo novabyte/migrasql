@@ -7,6 +7,7 @@ on:
     push:
         tags:
         - 'cmd/migrasql/v*'
+        - 'cmd/migrasqlfmt/v*'
 
 permissions:
     contents: 'read'
@@ -22,22 +23,24 @@ jobs:
                 fetch-depth: 0
         -   uses: 'actions/setup-go@v7'
             with:
-                cache-dependency-path: 'cmd/migrasql/go.sum'
+                cache-dependency-path: 'cmd/*/go.sum'
                 go-version: 'stable'
+        -   name: 'Find the command module'
+            run: 'echo "MODULE=${GITHUB_REF_NAME%/v*}" >> "$GITHUB_ENV"'
         -   name: 'Check the command requires a released library'
             run: |
                 if go mod edit -json | jq -e '.Replace' > /dev/null; then
-                    echo "::error file=cmd/migrasql/go.mod::remove the replace directive before tagging the command, go install ignores it"
+                    echo "::error file=$MODULE/go.mod::remove the replace directive before tagging the command, go install ignores it"
                     exit 1
                 fi
                 version=$(go mod edit -json | jq -r '.Require[] | select(.Path == "github.com/novabyte/migrasql") | .Version')
                 if ! git rev-parse -q --verify "refs/tags/${version}" > /dev/null; then
-                    echo "::error file=cmd/migrasql/go.mod::github.com/novabyte/migrasql ${version} is not a tag of this repository, tag the library first and require that version"
+                    echo "::error file=$MODULE/go.mod::github.com/novabyte/migrasql ${version} is not a tag of this repository, tag the library first and require that version"
                     exit 1
                 fi
-            working-directory: 'cmd/migrasql'
+            working-directory: '${{ env.MODULE }}'
         -   name: 'Build the command as go install would'
             run: 'go build ./...'
-            working-directory: 'cmd/migrasql'
+            working-directory: '${{ env.MODULE }}'
             env:
                 GOWORK: 'off'

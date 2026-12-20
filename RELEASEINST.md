@@ -86,3 +86,52 @@ go tool migrasql version   # migrasql v$V
 ```
 
 Check that https://pkg.go.dev/github.com/novabyte/migrasql shows the new version, and request it there if it doesn't.
+
+# Releasing migrasqlfmt
+
+The `migrasqlfmt` command has a version of its own, tagged as `cmd/migrasqlfmt/vX.Y.Z`, and a CHANGELOG of its own in `cmd/migrasqlfmt/CHANGELOG.md`. It requires a released library, because `go install` ignores `replace` directives, and it imports the library's `internal/parse` package, so a library release which changes that package can need a formatter release too.
+
+```sh
+V=0.2.0
+PREV=0.1.0
+```
+
+1. Make sure CI passed on the last commit of `main`, and run `task`.
+2. If the formatter needs a newer library, release the library first, then point the formatter at it:
+
+   ```sh
+   cd cmd/migrasqlfmt
+   GOWORK=off go get "github.com/novabyte/migrasql@vX.Y.Z"
+   GOWORK=off go mod tidy
+   GOWORK=off go test ./...
+   cd ../..
+   ```
+
+3. In `cmd/migrasqlfmt/CHANGELOG.md`, move the entries under `## [Unreleased]` into a new `## [$V] - YYYY-MM-DD` section, and update the links at the bottom of the file:
+
+   ```
+   [Unreleased]: https://github.com/novabyte/migrasql/compare/cmd/migrasqlfmt/v$V...HEAD
+   [$V]: https://github.com/novabyte/migrasql/compare/cmd/migrasqlfmt/v$PREV...cmd/migrasqlfmt/v$V
+   ```
+
+   For the first release, link `[$V]` to `https://github.com/novabyte/migrasql/releases/tag/cmd/migrasqlfmt/v$V` instead.
+
+4. Commit, push, wait for CI, then tag and push the tag:
+
+   ```sh
+   git commit -am "migrasqlfmt $V release."
+   git push origin main
+   git tag -a "cmd/migrasqlfmt/v$V" -m "cmd/migrasqlfmt/v$V"
+   git push origin "cmd/migrasqlfmt/v$V"
+   ```
+
+   The Release Check workflow fails if `cmd/migrasqlfmt/go.mod` has a `replace` directive, or requires a library version which isn't a tag.
+
+5. Create the GitHub release from the version's CHANGELOG section, as for the library, with the tag `cmd/migrasqlfmt/v$V`.
+6. Verify:
+
+   ```sh
+   cd "$(mktemp -d)" && go mod init example.com/try
+   go get -tool "github.com/novabyte/migrasql/cmd/migrasqlfmt@v$V"
+   echo 'select 1' | go tool migrasqlfmt   # SELECT 1;
+   ```

@@ -1,0 +1,2 @@
+go test fuzz v1
+string("(;seleCt 000000''order BY 000)")

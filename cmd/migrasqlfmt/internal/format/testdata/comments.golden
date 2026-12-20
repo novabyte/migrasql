@@ -1,0 +1,40 @@
+-- +migrate Up
+-- Users and their settings.
+--
+-- Each user has one row.
+
+/* A block comment
+   on two lines, kept as written. */
+CREATE TABLE users ( -- one row per user
+    id bigint PRIMARY KEY, -- the key
+    -- the address they sign in with
+    email text NOT NULL, /* checked below */
+    name text
+); -- after the statement
+
+-- a comment on the next line
+SELECT
+    a, -- first
+    b /* second */,
+    c
+FROM
+    t -- the table
+WHERE
+    x = 1 -- one
+    AND y = 2;
+
+SELECT
+    'a'
+    'b' AS joined,
+    'c' 'd' AS mysql_style;
+
+INSERT INTO t (a) VALUES (1); -- no semicolon before this comment
+
+SELECT /*+ IndexScan(t) */ * FROM t /*! STRAIGHT_JOIN */;
+
+-- +migrate Down
+-- +migrate StatementBegin
+DROP TABLE users;
+-- +migrate StatementEnd
+
+-- the end

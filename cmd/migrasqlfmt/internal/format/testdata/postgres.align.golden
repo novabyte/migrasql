@@ -1,0 +1,143 @@
+-- +migrate Up
+CREATE TABLE IF NOT EXISTS public.users (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    email text NOT NULL UNIQUE,
+    display_name varchar(100),
+    settings jsonb NOT NULL DEFAULT '{}'::jsonb,
+    tags text[] NOT NULL DEFAULT '{}',
+    created_at timestamp with time zone NOT NULL DEFAULT now(),
+    CONSTRAINT users_email_check
+        CHECK (email <> '' AND position('@' IN email) > 1)
+);
+
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS users_lower_email_idx ON
+    public.users USING btree (lower(email)) INCLUDE (display_name)
+WHERE deleted_at IS NULL;
+
+ALTER TABLE users
+    ADD COLUMN status text NOT NULL DEFAULT 'active',
+    ADD CONSTRAINT users_status_check
+        CHECK (status IN ('active', 'disabled', 'deleted')),
+    ALTER COLUMN display_name TYPE varchar(200);
+
+ALTER TABLE users RENAME COLUMN display_name TO name;
+
+COMMENT ON TABLE users IS 'People who can sign in.';
+
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+
+CREATE VIEW active_users AS
+SELECT id, email, name FROM users WHERE status = 'active';
+
+CREATE MATERIALIZED VIEW user_counts AS
+SELECT status, count(*) AS n FROM users GROUP BY status WITH NO DATA;
+
+  SELECT u.id,
+         u.email,
+         coalesce(u.name, '') AS name,
+         count(o.id) FILTER (WHERE o.paid) AS paid_orders,
+         sum(o.total) OVER (
+             PARTITION BY u.id
+             ORDER BY o.created_at
+             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+         ) AS running_total
+    FROM users u
+         LEFT JOIN orders o ON o.user_id = u.id AND o.deleted_at IS NULL
+         CROSS JOIN LATERAL (SELECT max(created_at) AS last_seen
+                               FROM sessions s
+                              WHERE s.user_id = u.id) ls
+   WHERE u.settings @> '{"beta": true}'
+     AND u.tags && ARRAY['admin']
+     AND (
+             u.created_at BETWEEN now() - interval '30 days' AND now()
+             OR u.id = ANY($1::bigint[])
+         )
+GROUP BY u.id,
+         u.email,
+         u.name
+  HAVING count(o.id) > 0
+ORDER BY paid_orders DESC NULLS LAST,
+         u.id
+   LIMIT 50
+  OFFSET 100;
+
+WITH RECURSIVE tree(id, parent_id, depth) AS (
+    SELECT id,
+           parent_id,
+           0
+      FROM nodes
+     WHERE parent_id IS NULL
+    UNION ALL
+    SELECT n.id,
+           n.parent_id,
+           t.depth + 1
+      FROM nodes n
+           JOIN tree t ON n.parent_id = t.id
+)
+  SELECT *
+    FROM tree
+ORDER BY depth;
+
+INSERT INTO users (email, name)
+     SELECT email,
+            name
+       FROM staging_users
+      WHERE NOT EXISTS (SELECT 1
+                          FROM users
+                         WHERE users.email = staging_users.email)
+ON CONFLICT (email)
+ DO NOTHING;
+
+   UPDATE users u
+      SET name = s.name,
+          settings = u.settings || jsonb_build_object('source', 'import')
+     FROM staging_users s
+    WHERE s.email = u.email
+      AND u.name IS DISTINCT FROM s.name
+RETURNING u.id,
+          u.name;
+
+DELETE FROM sessions
+      USING users
+      WHERE sessions.user_id = users.id
+        AND users.status = 'deleted';
+
+SELECT id,
+       data ->> 'kind' AS kind,
+       (data #>> '{a,b}')::int AS ab,
+       CASE status WHEN 'a' THEN 1 WHEN 'b' THEN 2 ELSE 3 END
+  FROM events
+ WHERE id = $1
+   AND kind <> 'x'
+   AND score >= 1.5e-3
+   AND -1 < delta;
+
+CREATE OR REPLACE FUNCTION set_updated_at()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+begin
+    new.updated_at := now();
+    return new;
+end;
+$$;
+
+CREATE TRIGGER users_set_updated_at
+    BEFORE UPDATE ON users
+    FOR EACH ROW
+    WHEN (old.* IS DISTINCT FROM new.*)
+    EXECUTE FUNCTION set_updated_at();
+
+CREATE POLICY users_owner ON users
+    AS PERMISSIVE
+    FOR ALL
+    TO app_user
+    USING (id = current_setting('app.user_id')::bigint)
+    WITH CHECK (id = current_setting('app.user_id')::bigint);
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_user;
+
+DO $$ begin raise notice 'done'; end $$;
+
+-- +migrate Down
+DROP TABLE users;

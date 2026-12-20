@@ -1,0 +1,2 @@
+go test fuzz v1
+string("CreAte definer``@!)0 definer``@0")

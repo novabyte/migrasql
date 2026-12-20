@@ -13,9 +13,17 @@ permissions:
 
 jobs:
     fuzz:
-        name: 'fuzz (FuzzParse)'
+        name: 'fuzz (${{ matrix.target }})'
         runs-on: 'ubuntu-latest'
         timeout-minutes: 30
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                -   target: 'FuzzParse'
+                    dir: 'internal/parse'
+                -   target: 'FuzzFormat'
+                    dir: 'cmd/migrasqlfmt/internal/format'
         steps:
         -   uses: 'actions/checkout@v7'
         -   uses: 'actions/setup-go@v7'
@@ -24,21 +32,21 @@ jobs:
                 go-version: 'stable'
         -   name: 'Fuzz for 20m'
             env:
-                FUZZ_TARGET: 'FuzzParse'
+                FUZZ_TARGET: '${{ matrix.target }}'
             run: |
                 if ! go test -list "^$FUZZ_TARGET\$" . | grep -x "$FUZZ_TARGET" > /dev/null; then
                     echo "::error::fuzz target $FUZZ_TARGET not found in $PWD"
                     exit 1
                 fi
                 go test -run '^$' -fuzz "^$FUZZ_TARGET\$" -fuzztime 20m .
-            working-directory: 'internal/parse'
+            working-directory: '${{ matrix.dir }}'
         -   name: 'Upload failing inputs'
             if: 'failure()'
             uses: 'actions/upload-artifact@v7'
             with:
                 if-no-files-found: 'ignore'
-                name: 'fuzz-FuzzParse'
-                path: 'internal/parse/testdata/fuzz'
+                name: 'fuzz-${{ matrix.target }}'
+                path: '${{ matrix.dir }}/testdata/fuzz'
 
     govulncheck:
         name: 'govulncheck'
@@ -58,3 +66,6 @@ jobs:
         -   name: 'Command'
             run: 'go tool -modfile=../../tests/go.mod govulncheck ./...'
             working-directory: 'cmd/migrasql'
+        -   name: 'Formatter'
+            run: 'go tool -modfile=../../tests/go.mod govulncheck ./...'
+            working-directory: 'cmd/migrasqlfmt'

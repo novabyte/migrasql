@@ -20,6 +20,7 @@ migrasql was created and is maintained by Chris Molozian ([@novabyte](https://gi
 * **Guard rails** - Missing files, out-of-order migrations, and rollbacks without Down statements are errors unless you allow them. A rollback undoes one migration unless you ask for more.
 * **Command line tool** - Run it as a Go tool of your module, or as a `migrate` subcommand of your application.
 * **Transaction checks** - Find statements PostgreSQL won't run in a transaction, such as `CREATE INDEX CONCURRENTLY`, without a database.
+* **A formatter** - `migrasqlfmt` lays out migration files in a consistent style, and checks that the SQL it prints means the same as what it read.
 * **Built for CI** - Dry runs that print the SQL, JSON logs, `log/slog` integration, and exit statuses scripts can act on.
 
 Have a look at the [package documentation](https://pkg.go.dev/github.com/novabyte/migrasql) for the full reference, and at [`example_test.go`](example_test.go) for examples.
@@ -205,6 +206,46 @@ func TestMigrations(t *testing.T) {
 
 `go tool migrasql validate` runs the same check.
 
+### Formatting Migrations
+
+`migrasqlfmt` formats migration files, much as gofmt formats Go. It is a separate command, versioned on its own, which needs nothing but the standard library and migrasql's parser:
+
+```sh
+go get -tool github.com/novabyte/migrasql/cmd/migrasqlfmt@latest
+go tool migrasqlfmt -l migrations   # list the files whose formatting differs; exits 1 if there are any
+go tool migrasqlfmt -w migrations   # rewrite them
+```
+
+A statement which fits in 80 columns stays on one line. A longer one gets a line for each clause, with its items indented below it:
+
+```sql
+-- +migrate Up
+CREATE TABLE accounts (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    email text NOT NULL UNIQUE,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX accounts_created_at_idx ON accounts (created_at);
+
+-- +migrate Down
+DROP TABLE accounts;
+```
+
+It reads files with migrasql's own parser, upper-cases keywords, and changes nothing else but whitespace. Comments, strings, and function bodies are kept as written, and it refuses to print anything that wouldn't parse into the same statements. `-d` shows a diff, `-width` and `-indent` adjust the layout, and `-align` lines up each query's keywords in a river:
+
+```sql
+  SELECT a.id,
+         a.email,
+         count(*) AS sessions
+    FROM accounts a
+         JOIN sessions s ON s.account_id = a.id
+   WHERE a.created_at > now() - interval '7 days'
+GROUP BY a.id,
+         a.email
+ORDER BY sessions DESC;
+```
+
 ### Adopting an Existing Database
 
 A database whose schema already exists needs its history recorded, not its migrations run. Write migrations that recreate the current schema, then mark them as applied:
@@ -304,15 +345,16 @@ migrasql starts at v0.9.0. It can run in production, but its API is frozen only 
 
 Bug reports and pull requests are welcome on GitHub. If you'd like to add a feature, please open an issue first to discuss it.
 
-The codebase requires Go 1.26 or later, and has three Go modules: the library at the root, the command in `cmd/migrasql`, and the tests in `tests`. Run these commands from the repository root:
+The codebase requires Go 1.26 or later, and has four Go modules: the library at the root, the command in `cmd/migrasql`, the formatter in `cmd/migrasqlfmt`, and the tests in `tests`. Run these commands from the repository root:
 
 ```sh
-task                                 # check formatting, vet, lint, and test every module, as CI does
-go test -race ./...                  # test the library, cli, pgcheck, and the SQL parser
-(cd tests && go test -race ./...)    # run the mocked tests, and the real-database tests on SQLite
-(cd cmd/migrasql && go build ./...)  # build the command line tool
-task vulncheck                       # check every module for known vulnerabilities
-task fuzz FUZZTIME=30s               # fuzz the SQL parser
+task                                    # check formatting, vet, lint, and test every module, as CI does
+go test -race ./...                     # test the library, cli, pgcheck, and the SQL parser
+(cd tests && go test -race ./...)       # run the mocked tests, and the real-database tests on SQLite
+(cd cmd/migrasqlfmt && go test ./...)   # test the formatter
+(cd cmd/migrasql && go build ./...)     # build the command line tool
+task vulncheck                          # check every module for known vulnerabilities
+task fuzz FUZZTIME=30s                  # fuzz the SQL parser, then the formatter
 ```
 
 The tests in `tests` also run against PostgreSQL and MySQL or MariaDB when these are set:

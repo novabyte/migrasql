@@ -1,0 +1,92 @@
+-- +migrate Up
+CREATE TABLE `orders` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `user_id` bigint unsigned NOT NULL,
+    `status` enum('new', 'paid', 'shipped') NOT NULL DEFAULT 'new',
+    `total` decimal(10, 2) NOT NULL DEFAULT 0.00,
+    `note` text COMMENT 'free text',
+    `created_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (`id`),
+    key `orders_user_idx` (`user_id`),
+    CONSTRAINT `orders_user_fk` FOREIGN KEY (`user_id`) REFERENCES
+        `users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+ALTER TABLE orders
+    ADD COLUMN paid_at datetime NULL AFTER status,
+    ADD INDEX orders_paid_idx (paid_at),
+    MODIFY COLUMN note varchar(500) NOT NULL DEFAULT '';
+
+INSERT INTO counters (name, value)
+VALUES
+    ('orders', 1),
+    ('users', 1)
+ON DUPLICATE KEY UPDATE
+    value = value + VALUES(value);
+
+REPLACE INTO settings (k, v) VALUES ('mode', 'fast');
+
+INSERT IGNORE INTO tags (name) VALUES ('a');
+
+SELECT
+    o.id,
+    o.total,
+    if(o.status = 'paid', 'yes', 'no') AS paid,
+    left(o.note, 10) AS preview
+FROM
+    `orders` o
+    STRAIGHT_JOIN users u ON u.id = o.user_id
+WHERE
+    o.total > 100
+    AND u.email LIKE '%@example.com'
+ORDER BY
+    o.created_at DESC
+LIMIT 10;
+
+SET @total := (SELECT sum(total) FROM orders);
+
+CREATE DEFINER=`root`@`localhost` PROCEDURE
+    close_orders(IN cutoff datetime, OUT closed int)
+BEGIN
+    DECLARE done int DEFAULT 0;
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1;
+    close_loop: LOOP
+        UPDATE orders
+        SET
+            status = 'shipped'
+        WHERE
+            status = 'paid'
+            AND paid_at < cutoff
+        LIMIT 100;
+        IF row_count() = 0 THEN
+            LEAVE close_loop;
+        ELSEIF row_count() < 100 THEN
+            SET closed = closed + row_count();
+        ELSE
+            SET closed = closed + 100;
+        END IF;
+    END LOOP close_loop;
+    REPEAT
+        SET done = done + 1;
+    UNTIL done > 3
+    END REPEAT;
+    CASE
+        WHEN closed > 10 THEN
+            SET closed = 10;
+        ELSE
+            SET closed = closed;
+    END CASE;
+END;
+
+CREATE TRIGGER orders_total_check BEFORE INSERT ON orders FOR EACH ROW
+    SET new.total = greatest(new.total, 0);
+
+CREATE EVENT purge_orders ON SCHEDULE EVERY 1 day STARTS '2026-01-01 00:00:00'
+DO
+    DELETE FROM orders
+    WHERE
+        status = 'shipped'
+        AND created_at < now() - interval 1 year;
+
+-- +migrate Down
+DROP PROCEDURE close_orders;
