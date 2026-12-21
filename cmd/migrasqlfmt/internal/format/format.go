@@ -29,10 +29,10 @@ type Options struct {
 	// Tabs indents with tabs instead of spaces. A tab counts as Indent
 	// columns when fitting lines in Width.
 	Tabs bool
-	// Align right-aligns the clause keywords of each query in a river, as
+	// River right-aligns the clause keywords of each query in a river, as
 	// in Joe Celko's style, rather than putting each keyword on a line of
 	// its own.
-	Align bool
+	River bool
 }
 
 // Format formats the SQL in src. It returns an error if src doesn't parse.
@@ -56,7 +56,7 @@ func Format(src []byte, opts Options) ([]byte, error) {
 }
 
 func formatStatements(input string, stmts []parse.Statement, opts Options) string {
-	w := &writer{input: input, opts: opts, f: formatter{align: opts.Align}}
+	w := &writer{input: input, opts: opts, f: formatter{river: opts.River, width: opts.Width, step: opts.Indent}}
 	for k, s := range stmts {
 		w.comments(s.Comments)
 		if len(s.Tokens) > 0 {

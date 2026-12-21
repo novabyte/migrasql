@@ -20,8 +20,8 @@ import (
 var update = flag.Bool("update", false, "rewrite the golden files in testdata")
 
 // TestGolden formats each testdata/*.sql file and compares the result with
-// its .golden file, and with its .align.golden file when formatted with
-// Align. Run "go test -update" to rewrite them after an intended change.
+// its .golden file, and with its .river.golden file when formatted with
+// River. Run "go test -update" to rewrite them after an intended change.
 func TestGolden(t *testing.T) {
 	inputs, err := filepath.Glob(filepath.Join("testdata", "*.sql"))
 	if err != nil {
@@ -35,7 +35,7 @@ func TestGolden(t *testing.T) {
 		opts   Options
 	}{
 		{".golden", Options{}},
-		{".align.golden", Options{Align: true}},
+		{".river.golden", Options{River: true}},
 	}
 	for _, input := range inputs {
 		src, err := os.ReadFile(input)
@@ -95,7 +95,7 @@ func TestRepositoryMigrations(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, opts := range []Options{{}, {Align: true}, {Width: 20, Tabs: true}} {
+			for _, opts := range []Options{{}, {River: true}, {Width: 20, Tabs: true}} {
 				got, err := Format(src, opts)
 				if err != nil {
 					t.Fatalf("Format(%+v) error = %v", opts, err)
@@ -191,9 +191,9 @@ func TestFormat(t *testing.T) {
 			want: "SELECT\n  a,\n  b\nFROM\n  t;\n",
 		},
 		{
-			name: "align",
+			name: "river",
 			in:   "select a, b from t where x = 1 and y = 2 order by a",
-			opts: Options{Width: 20, Align: true},
+			opts: Options{Width: 20, River: true},
 			want: "  SELECT a,\n         b\n    FROM t\n   WHERE x = 1\n     AND y = 2\nORDER BY a;\n",
 		},
 		{
@@ -234,6 +234,52 @@ func TestFormat(t *testing.T) {
 			want: "CREATE TABLE t (a timestamp with time zone, b time without time zone);\n",
 		},
 		{
+			name: "table columns aligned",
+			in:   "create table t (a int not null, b double precision, cc text primary key)",
+			opts: Options{Width: 30},
+			want: "CREATE TABLE t (\n    a  int  NOT NULL,\n    b  double precision,\n    cc text PRIMARY KEY\n);\n",
+		},
+		{
+			name: "table columns aligned with tabs",
+			in:   "create table t (a int, bbb text)",
+			opts: Options{Width: 20, Tabs: true},
+			want: "CREATE TABLE t (\n\ta   int,\n\tbbb text\n);\n",
+		},
+		{
+			name: "long data type left out of the alignment",
+			in:   "create table t (id int not null, state enum('new', 'paid', 'shipped', 'lost') not null, n int default 0 not null)",
+			opts: Options{Width: 50},
+			want: "CREATE TABLE t (\n    id    int NOT NULL,\n    state enum('new', 'paid', 'shipped', 'lost')\n        NOT NULL,\n    n     int DEFAULT 0 NOT NULL\n);\n",
+		},
+		{
+			name: "table constraints, indexes and columns without a type",
+			in:   "create table t (id integer primary key, body, n not null, key idx (body), index int not null, key varchar(10) not null, unique (n))",
+			opts: Options{Width: 40},
+			want: "CREATE TABLE t (\n    id    integer     PRIMARY KEY,\n    body,\n    n                 NOT NULL,\n    key idx (body),\n    INDEX int         NOT NULL,\n    key   varchar(10) NOT NULL,\n    UNIQUE (n)\n);\n",
+		},
+		{
+			name: "comment inside a column's definition",
+			in:   "create table t (a int not null, bb text -- c\n not null, -- d\n ccc int)",
+			want: "CREATE TABLE t (\n    a   int NOT NULL,\n    bb text -- c\n    NOT NULL, -- d\n    ccc int\n);\n",
+		},
+		{
+			name: "index clauses",
+			in:   "create index concurrently if not exists t_a_idx on t using btree (a, b) include (c) where a > 0 and b is not null",
+			opts: Options{Width: 50},
+			want: "CREATE INDEX CONCURRENTLY IF NOT EXISTS t_a_idx\n    ON t\n    USING btree (a, b)\n    INCLUDE (c)\n    WHERE a > 0 AND b IS NOT NULL;\n",
+		},
+		{
+			name: "index condition on lines of its own",
+			in:   "create index on t (a) where a > 0 and b is not null",
+			opts: Options{Width: 30},
+			want: "CREATE INDEX\n    ON t (a)\n    WHERE\n        a > 0\n        AND b IS NOT NULL;\n",
+		},
+		{
+			name: "index which fits on one line",
+			in:   "create unique index t_a_idx on t (a) where a > 0",
+			want: "CREATE UNIQUE INDEX t_a_idx ON t (a) WHERE a > 0;\n",
+		},
+		{
 			name: "case without its end inside parentheses",
 			in:   "select case (case) end",
 			want: "SELECT CASE (CASE) END;\n",
@@ -267,13 +313,13 @@ func TestFormat(t *testing.T) {
 		{
 			name: "aligned subquery",
 			in:   "create view v as (select a, b from t where x = 1)",
-			opts: Options{Width: 30, Align: true},
+			opts: Options{Width: 30, River: true},
 			want: "CREATE VIEW v AS\n(SELECT a,\n        b\n   FROM t\n  WHERE x = 1);\n",
 		},
 		{
 			name: "common table expression in a river",
 			in:   "with r as (select a, b from t where x = 1) select * from r",
-			opts: Options{Width: 30, Align: true},
+			opts: Options{Width: 30, River: true},
 			want: "WITH r AS (\n    SELECT a,\n           b\n      FROM t\n     WHERE x = 1\n)\nSELECT *\n  FROM r;\n",
 		},
 		{
@@ -415,6 +461,28 @@ func TestPrinter(t *testing.T) {
 			p := &printer{width: tt.width, step: 4}
 			if got := p.print(tt.d); got != tt.want {
 				t.Errorf("print() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestFlat(t *testing.T) {
+	cases := []struct {
+		name string
+		d    doc
+		want string
+		ok   bool
+	}{
+		{"lines become spaces", concat{text("a"), nest{concat{spaceLine, text("b")}}, softLine, text("c")}, "a bc", true},
+		{"pad left out", concat{text("a"), pad(3), space, text("b")}, "a b", true},
+		{"hard line", concat{text("a"), hardLine{}, text("b")}, "a\nb", false},
+		{"line comment", concat{text("a"), space, lineComment("-- c")}, "a -- c", false},
+		{"text of several lines", verbatim("'a\nb'"), "'a\nb'", false},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			if got, ok := flat(tt.d); got != tt.want || ok != tt.ok {
+				t.Errorf("flat() = %q, %v; want %q, %v", got, ok, tt.want, tt.ok)
 			}
 		})
 	}

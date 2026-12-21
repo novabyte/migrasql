@@ -6,10 +6,10 @@
 /* A block comment
    on two lines, kept as written. */
 CREATE TABLE users ( -- one row per user
-    id bigint PRIMARY KEY, -- the key
+    id    bigint PRIMARY KEY, -- the key
     -- the address they sign in with
-    email text NOT NULL, /* checked below */
-    name text
+    email text   NOT NULL, /* checked below */
+    name  text
 ); -- after the statement
 
 -- a comment on the next line

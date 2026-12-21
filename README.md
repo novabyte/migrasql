@@ -216,13 +216,13 @@ go tool migrasqlfmt -l migrations   # list the files whose formatting differs; e
 go tool migrasqlfmt -w migrations   # rewrite them
 ```
 
-A statement which fits in 80 columns stays on one line. A longer one gets a line for each clause, with its items indented below it:
+A statement which fits in 80 columns stays on one line. A longer one gets a line for each clause, with its items indented below it, and a table's columns are aligned, as gofmt aligns the fields of a struct:
 
 ```sql
 -- +migrate Up
 CREATE TABLE accounts (
-    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    email text NOT NULL UNIQUE,
+    id         bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    email      text        NOT NULL UNIQUE,
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -232,7 +232,7 @@ CREATE INDEX accounts_created_at_idx ON accounts (created_at);
 DROP TABLE accounts;
 ```
 
-It reads files with migrasql's own parser, upper-cases keywords, and changes nothing else but whitespace. Comments, strings, and function bodies are kept as written, and it refuses to print anything that wouldn't parse into the same statements. `-d` shows a diff, `-width` and `-indent` adjust the layout, and `-align` lines up each query's keywords in a river:
+It reads files with migrasql's own parser, upper-cases keywords, and changes nothing else but whitespace. Comments, strings, and function bodies are kept as written, and it refuses to print anything that wouldn't parse into the same statements. `-d` shows a diff, `-width` and `-indent` adjust the layout, and `-river` lines up each query's keywords in a river:
 
 ```sql
   SELECT a.id,

@@ -107,13 +107,13 @@ type clause struct {
 // width, the width of the longest keyword in the query.
 func (f *formatter) clause(c *clause, width int) doc {
 	head := concat{f.flow(c.kw)}
-	if f.align && !c.kw[0].atom.glued() {
+	if f.river && !c.kw[0].atom.glued() {
 		head = concat{pad(width - len(keywordText(c.kw))), head}
 	}
 	body := c.body
 	// Comments on the keyword's line stay there. In a river they start the
 	// body instead, which keeps it in the river's column.
-	for !f.align && len(body) > 0 && body[0].trailingComment() {
+	for !f.river && len(body) > 0 && body[0].trailingComment() {
 		head = append(head, before(body[0].atom, space), atomDoc(body[0].atom))
 		body = body[1:]
 	}
@@ -123,19 +123,19 @@ func (f *formatter) clause(c *clause, width int) doc {
 	// inline separates the keyword from a body on its line, and line from a
 	// body indented below it.
 	inline, line := before(body[0].atom, space), before(body[0].atom, spaceLine)
-	if _, ok := inline.(hardLine); ok && f.align {
+	if _, ok := inline.(hardLine); ok && f.river {
 		inline = concat{inline, pad(width + 1)} // the body stays in the river's column
 	}
 	switch c.def.body {
 	case bodyWith:
 		return concat{head, inline, f.list(body, false)}
 	case bodyFlow:
-		if f.align {
+		if f.river {
 			return concat{head, inline, align{f.flow(body)}}
 		}
 		return concat{head, inline, f.flow(body)}
 	case bodyConditions:
-		if f.align {
+		if f.river {
 			return concat{head, inline, f.riverConditions(body, width)}
 		}
 		return concat{head, nest{concat{line, f.conditions(body)}}}
@@ -146,7 +146,7 @@ func (f *formatter) clause(c *clause, width int) doc {
 	} else {
 		d = f.list(body, false)
 	}
-	if f.align {
+	if f.river {
 		return concat{head, inline, align{d}}
 	}
 	return concat{head, nest{concat{line, d}}}
@@ -276,7 +276,7 @@ func (f *formatter) query(nodes []node) doc {
 			out = append(out, f.clause(c, width))
 		}
 	}
-	if f.align {
+	if f.river {
 		return group{align{out}}
 	}
 	return group{out}

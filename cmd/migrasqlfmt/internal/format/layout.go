@@ -12,6 +12,8 @@ type node struct {
 	kids []node
 	end  *atom // the closing atom of a group; nil if it is missing
 	open bool  // whether this is a group
+	// columns means this group lists the columns of a CREATE TABLE.
+	columns bool
 }
 
 func (n *node) isWord(word string) bool {
@@ -145,10 +147,17 @@ func sep(prev, next *node) doc {
 // flow lays out nodes as running text which wraps where it must, with
 // continuation lines indented one level.
 func (f *formatter) flow(nodes []node) doc {
+	return f.flowAfter(nodes, false)
+}
+
+// flowAfter lays out nodes as flow does. With wrap, they follow other text
+// on their line, from which a space separates them, or a line break if they
+// have to wrap.
+func (f *formatter) flowAfter(nodes []node, wrap bool) doc {
 	var (
 		out   concat
 		chunk concat
-		fill  bool // whether chunk follows a place where the flow may wrap
+		fill  = wrap // whether chunk follows a place where the flow may wrap
 	)
 	flush := func() {
 		switch {
@@ -192,7 +201,7 @@ func (f *formatter) node(n, prev *node) doc {
 	// In a river, a query in parentheses is aligned to them, except the
 	// query of a common table expression, after AS, whose parenthesis can be
 	// far to the right.
-	return f.paren(n, f.align && (prev == nil || !prev.isKeyword("AS")))
+	return f.paren(n, f.river && (prev == nil || !prev.isKeyword("AS")))
 }
 
 func closing(n *node, d doc) doc {
@@ -227,6 +236,8 @@ func (f *formatter) paren(n *node, alignQuery bool) doc {
 			return concat{open, align{f.query(kids)}, closing(n, nil)}
 		}
 		inner = f.query(kids)
+	case n.columns && hasKind(kids, kindComma):
+		inner = f.columns(kids)
 	case first == "PARTITION" || first == "ORDER":
 		inner = f.windowSpec(kids)
 	case hasKind(kids, kindSemicolon):
@@ -387,10 +398,17 @@ func (f *formatter) list(nodes []node, fill bool) doc {
 			fill = false
 		}
 	}
+	return f.items(items, fill, func(i int) doc { return f.flow(items[i].nodes) })
+}
+
+// items lays out the items of a list, each as body returns it, followed by
+// its comma and the comments after that: one per line when they don't fit on
+// one line, or filling lines when fill is set.
+func (f *formatter) items(items []item, fill bool, body func(i int) doc) doc {
 	var out concat
 	for i := range items {
 		it := &items[i]
-		d := concat{f.flow(it.nodes)}
+		d := concat{body(i)}
 		if it.comma != nil {
 			d = append(d, before(it.comma, nil), atomDoc(it.comma))
 		}

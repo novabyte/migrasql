@@ -6,7 +6,11 @@ package format
 import "slices"
 
 type formatter struct {
-	align bool
+	// river right-aligns the clause keywords of each query.
+	river bool
+	// width is the line width, and step the width of one level of
+	// indentation, in columns.
+	width, step int
 }
 
 // statement lays out the atoms of one statement, without its semicolon.
@@ -67,8 +71,11 @@ func (f *formatter) create(atoms []atom, nodes []node, object int) doc {
 		if as := asQuery(nodes); as >= 0 {
 			return group{concat{f.flow(nodes[:as+1]), before(nodes[as+1].atom, spaceLine), f.query(nodes[as+1:])}}
 		}
+		if c := columnList(nodes, i); word == "TABLE" && c >= 0 {
+			nodes[c].columns = true
+		}
 	case "INDEX":
-		return f.query(nodes)
+		return f.index(nodes, i)
 	case "FUNCTION", "PROCEDURE":
 		return f.routine(atoms, nodes, i, routineOptions)
 	case "TRIGGER":
@@ -93,6 +100,35 @@ func asQuery(nodes []node) int {
 		}
 	}
 	return -1
+}
+
+// indexClauses are the keywords which start a clause of CREATE INDEX.
+var indexClauses = wordSet(`ON USING INCLUDE NULLS WITH TABLESPACE WHERE`)
+
+// index lays out CREATE INDEX, whose INDEX is nodes[object]: on one line if
+// it fits, and otherwise with each clause, from the table after ON to the
+// condition after WHERE, on a line of its own, indented.
+func (f *formatter) index(nodes []node, object int) doc {
+	parts := [][]node{nil}
+	where := false
+	for i := range nodes {
+		n := &nodes[i]
+		if i > object && !where && !n.open && n.atom.keyword && indexClauses[n.atom.word] && n.atom.gap == gapAny {
+			parts = append(parts, nil)
+			where = n.atom.word == "WHERE"
+		}
+		parts[len(parts)-1] = append(parts[len(parts)-1], *n)
+	}
+	var clauses concat
+	for _, p := range parts[1:] {
+		clauses = append(clauses, spaceLine)
+		if p[0].isWord("WHERE") && len(p) > 1 {
+			clauses = append(clauses, group{concat{atomDoc(p[0].atom), nest{concat{before(p[1].atom, spaceLine), f.conditions(p[1:])}}}})
+		} else {
+			clauses = append(clauses, f.flow(p))
+		}
+	}
+	return group{concat{f.flow(parts[0]), nest{clauses}}}
 }
 
 // alterTable lays out ALTER TABLE with one action per line when they don't

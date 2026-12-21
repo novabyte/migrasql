@@ -5,7 +5,12 @@
 //
 // It lays out each statement on one line if it fits, and otherwise puts each
 // clause on its own line with its items indented below it, one per line, in
-// the style of pgFormatter. Keywords are printed in upper case; names,
+// the style of pgFormatter. A table which doesn't fit on one line has its
+// columns aligned, as gofmt aligns the fields of a struct: their names,
+// their data types, and their constraints. A data type so long that it would
+// push the constraints of the other columns off their lines isn't aligned
+// with. An index which doesn't fit has each of its clauses, from ON to
+// WHERE, on a line of its own. Keywords are printed in upper case; names,
 // functions and data types keep their case, and so do the comments, strings
 // and dollar-quoted function bodies, which are never changed. Statements are
 // separated by one empty line, and migration directives such as
@@ -26,14 +31,14 @@
 // a file or a directory, whose .sql files are formatted recursively. The
 // flags are:
 //
-//	-align
-//		right-align the clause keywords of each query in a river
 //	-d
 //		print a diff of the changes instead of the formatted SQL
 //	-indent n
 //		indent by n spaces (default 4)
 //	-l
 //		list the files whose formatting differs
+//	-river
+//		right-align the clause keywords of each query in a river
 //	-tabs
 //		indent with tabs instead of spaces
 //	-tokens

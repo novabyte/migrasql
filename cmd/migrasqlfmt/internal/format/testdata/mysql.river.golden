@@ -1,11 +1,11 @@
 -- +migrate Up
 CREATE TABLE `orders` (
-    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
-    `user_id` bigint unsigned NOT NULL,
-    `status` enum('new', 'paid', 'shipped') NOT NULL DEFAULT 'new',
-    `total` decimal(10, 2) NOT NULL DEFAULT 0.00,
-    `note` text COMMENT 'free text',
-    `created_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    `id`         bigint unsigned NOT NULL AUTO_INCREMENT,
+    `user_id`    bigint unsigned NOT NULL,
+    `status`     enum('new', 'paid', 'shipped') NOT NULL DEFAULT 'new',
+    `total`      decimal(10, 2)  NOT NULL DEFAULT 0.00,
+    `note`       text            COMMENT 'free text',
+    `created_at` datetime(6)     NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     PRIMARY KEY (`id`),
     key `orders_user_idx` (`user_id`),
     CONSTRAINT `orders_user_fk` FOREIGN KEY (`user_id`) REFERENCES

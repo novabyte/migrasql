@@ -155,9 +155,9 @@ func TestRunOptions(t *testing.T) {
 	if want := "SELECT\n\ta,\n\tb\nFROM\n\tt;\n"; status != 0 || stdout != want {
 		t.Errorf("run(-tabs) = %d, %q; want 0, %q", status, stdout, want)
 	}
-	stdout, _, status = runCLI(t, "select a, b from t where x", "-width", "10", "-align")
+	stdout, _, status = runCLI(t, "select a, b from t where x", "-width", "10", "-river")
 	if want := "SELECT a,\n       b\n  FROM t\n WHERE x;\n"; status != 0 || stdout != want {
-		t.Errorf("run(-align) = %d, %q; want 0, %q", status, stdout, want)
+		t.Errorf("run(-river) = %d, %q; want 0, %q", status, stdout, want)
 	}
 }
 
@@ -185,7 +185,7 @@ func TestRunUsage(t *testing.T) {
 
 func TestRunHelp(t *testing.T) {
 	stdout, stderr, status := runCLI(t, "", "-h")
-	if status != 0 || stdout != "" || !strings.Contains(stderr, "usage: migrasqlfmt") || !strings.Contains(stderr, "-align") {
+	if status != 0 || stdout != "" || !strings.Contains(stderr, "usage: migrasqlfmt") || !strings.Contains(stderr, "-river") {
 		t.Errorf("run(-h) = %d, stdout %q, stderr %q; want 0 and usage", status, stdout, stderr)
 	}
 }

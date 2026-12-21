@@ -54,7 +54,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	flags.IntVar(&c.opts.Width, "width", 80, "fit statements in lines of `n` columns")
 	flags.IntVar(&c.opts.Indent, "indent", 4, "indent by `n` spaces")
 	flags.BoolVar(&c.opts.Tabs, "tabs", false, "indent with tabs instead of spaces")
-	flags.BoolVar(&c.opts.Align, "align", false, "right-align the clause keywords of each query in a river")
+	flags.BoolVar(&c.opts.River, "river", false, "right-align the clause keywords of each query in a river")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0

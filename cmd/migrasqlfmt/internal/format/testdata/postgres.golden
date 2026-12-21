@@ -1,19 +1,20 @@
 -- +migrate Up
 CREATE TABLE IF NOT EXISTS public.users (
-    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    email text NOT NULL UNIQUE,
+    id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    email        text   NOT NULL UNIQUE,
     display_name varchar(100),
-    settings jsonb NOT NULL DEFAULT '{}'::jsonb,
-    tags text[] NOT NULL DEFAULT '{}',
-    created_at timestamp with time zone NOT NULL DEFAULT now(),
+    settings     jsonb  NOT NULL DEFAULT '{}'::jsonb,
+    tags         text[] NOT NULL DEFAULT '{}',
+    created_at   timestamp with time zone NOT NULL DEFAULT now(),
     CONSTRAINT users_email_check
         CHECK (email <> '' AND position('@' IN email) > 1)
 );
 
-CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS users_lower_email_idx ON
-    public.users USING btree (lower(email)) INCLUDE (display_name)
-WHERE
-    deleted_at IS NULL;
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS users_lower_email_idx
+    ON public.users
+    USING btree (lower(email))
+    INCLUDE (display_name)
+    WHERE deleted_at IS NULL;
 
 ALTER TABLE users
     ADD COLUMN status text NOT NULL DEFAULT 'active',

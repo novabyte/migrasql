@@ -4,6 +4,7 @@
 package format
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -34,7 +35,7 @@ type (
 	// hardLine is always a newline, and breaks every group around it.
 	hardLine struct{}
 	// pad is n spaces in a broken group and nothing in a flat one. It
-	// right-aligns keywords in a river.
+	// right-aligns keywords in a river, and aligns the columns of a table.
 	pad    int
 	concat []doc
 	// nest indents the lines in d by one more level.
@@ -82,6 +83,14 @@ type printCmd struct {
 	ind  indent
 	flat bool
 	d    doc
+}
+
+// flat returns d printed on one line, and whether it can be: a line comment
+// or text of several lines can't.
+func flat(d doc) (string, bool) {
+	p := &printer{width: math.MaxInt, step: 1}
+	s := p.print(group{d})
+	return s, !p.comment && !strings.ContainsAny(s, "\n\r")
 }
 
 func (p *printer) columns(ind indent) int {
